@@ -27,6 +27,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -438,6 +439,10 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
   }
   Shapes shapes;
   DenseMap<Value, SmallVector<unsigned>> axes;
+  DenseMap<Operation *, SmallVector<Value>> loadWindows;
+  DenseMap<Operation *, Shape> reshapeSources;
+  llvm::SmallPtrSet<Operation *, 16> reassociatedBroadcasts;
+  llvm::SmallPtrSet<Operation *, 16> scalarRowStoreViews;
   SmallVector<unsigned> parents;
   SmallVector<int64_t> bounds;
   SmallVector<std::pair<unsigned, int64_t>> requiredAlignments;
@@ -487,22 +492,89 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
            view.getValidExtents().empty();
   }
 
-  LogicalResult mapReshapeShape(pypto::ReshapeOp op) {
-    Value src = op->getOperand(0), dst = op->getResult(0);
-    if (!axes.count(src) || !axes.count(dst)) return success();
-    auto a = cast<pypto::TileType>(src.getType()).getShape();
-    auto b = cast<pypto::TileType>(dst.getType()).getShape();
-    if (isSingletonColumnView(op)) {
-      requiredAlignments.emplace_back(axes[src][0], allocationUnit(cast<TileType>(src.getType()).getElementType()));
-      return join(axes[src][0], axes[dst][0]);
+  static bool isScalarRowStoreView(pypto::ReshapeOp view, ArrayRef<int64_t> source, ArrayRef<int64_t> target) {
+    if (source != ArrayRef<int64_t>({1}) || target != ArrayRef<int64_t>({1, 1}) || !view.getExtents().empty() ||
+        !view.getValidExtents().empty() || view->use_empty())
+      return false;
+    Type elementType = cast<TileType>(view.getSource().getType()).getElementType();
+    // 64-bit stores require the existing matched tile and tensor layouts.
+    if (!elementType.isIntOrFloat() || elementType.getIntOrFloatBitWidth() >= 64) return false;
+    return llvm::all_of(view->getUsers(), [&](Operation *op) {
+      auto store = dyn_cast<pypto::StoreOp>(op);
+      if (!store || store.getValue() != view.getResult()) return false;
+      auto dest = dyn_cast<ShapedType>(store.getDest().getType());
+      return dest && dest.hasRank() && dest.getRank() == 2 && dest.getDimSize(0) == 1 &&
+             store.getOffsets().size() == 2 && matchPattern(store.getOffsets().front(), m_Zero());
+    });
+  }
+
+  // Match from both ends so a retained unit axis is only projected when
+  // there is exactly one ordered way to drop the source's unit axes.
+  static SmallVector<unsigned> projectUnitAxes(ArrayRef<int64_t> source, ArrayRef<int64_t> target, bool reverse) {
+    SmallVector<unsigned> projection;
+    for (unsigned offset : llvm::seq<unsigned>(source.size())) {
+      unsigned axis = reverse ? source.size() - 1 - offset : offset;
+      if (projection.size() < target.size()) {
+        unsigned targetAxis = reverse ? target.size() - 1 - projection.size() : projection.size();
+        if (source[axis] == target[targetAxis]) {
+          projection.push_back(axis);
+          continue;
+        }
+      }
+      if (source[axis] != 1) return {};
     }
-    if (a == ArrayRef<int64_t>({1}) && b == ArrayRef<int64_t>({1, 1})) {
-      return join(axes[src][0], axes[dst][1]);
+    if (projection.size() != target.size()) return {};
+    if (reverse) std::reverse(projection.begin(), projection.end());
+    return projection;
+  }
+
+  void rememberLoadWindow(pypto::ReshapeOp view, ArrayRef<int64_t> source, ArrayRef<int64_t> target) {
+    auto load = view.getSource().getDefiningOp<pypto::LoadOp>();
+    if (!load || !view.getValidExtents().empty() || target.empty() || target.size() >= source.size() ||
+        load.getValidExtents().size() != source.size())
+      return;
+    auto projection = projectUnitAxes(source, target, false);
+    if (projection.empty() || projection != projectUnitAxes(source, target, true)) return;
+
+    SmallVector<Value> window;
+    for (auto [axis, valid] : llvm::enumerate(load.getValidExtents())) {
+      if (llvm::is_contained(projection, axis)) {
+        window.push_back(valid);
+      } else if (!matchPattern(valid, m_One())) {
+        return;
+      }
     }
-    if (a == ArrayRef<int64_t>({1, 1}) && b == ArrayRef<int64_t>({1})) {
-      return join(axes[src][0], axes[dst][0]);
-    }
-    if (a == b) return equalShapes(ValueRange{src, dst});
+    loadWindows.try_emplace(view, std::move(window));
+  }
+
+  static bool hasSameReshapePrefix(ArrayRef<int64_t> source, ArrayRef<int64_t> target) {
+    if (source.size() < 2 || target.size() < 2 || source.back() != target.back()) return false;
+    auto a = getStaticNumElements(source.drop_back());
+    auto b = getStaticNumElements(target.drop_back());
+    return a && b && *a == *b;
+  }
+
+  bool canReassociateBroadcastPrefix(pypto::ReshapeOp view, ArrayRef<int64_t> source, ArrayRef<int64_t> target) {
+    auto *producer = view.getSource().getDefiningOp();
+    if (!isa_and_nonnull<pypto::RowExpandAddOp, pypto::RowExpandSubOp, pypto::RowExpandMulOp, pypto::RowExpandDivOp>(
+          producer) ||
+        source.size() == target.size() || !hasSameReshapePrefix(source, target))
+      return false;
+    Value carrierValue = producer->getOperand(0);
+    if (carrierValue.getDefiningOp<pypto::TileFullOp>())
+      return cast<TileType>(carrierValue.getType()).getShape() == source;
+    auto carrier = carrierValue.getDefiningOp<pypto::ReshapeOp>();
+    if (!carrier) return false;
+    auto valid = carrier.getValidExtents();
+    if (valid.size() != source.size()) return false;
+    return llvm::all_of(llvm::zip(source, valid), [](auto entry) {
+      auto [dim, extent] = entry;
+      APInt n;
+      return matchPattern(extent, m_ConstantInt(&n)) && n.getSExtValue() == dim;
+    });
+  }
+
+  LogicalResult joinNonUnitReshapeAxes(Value src, Value dst, ArrayRef<int64_t> a, ArrayRef<int64_t> b) {
     SmallVector<unsigned> ai, bi;
     for (auto [i, dim] : llvm::enumerate(a))
       if (dim != 1) ai.push_back(i);
@@ -514,6 +586,36 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     for (auto [i, j] : llvm::zip(ai, bi))
       if (failed(join(axes[src][i], axes[dst][j]))) return failure();
     return success();
+  }
+
+  LogicalResult mapReshapeShape(pypto::ReshapeOp op) {
+    Value src = op->getOperand(0), dst = op->getResult(0);
+    if (!axes.count(src) || !axes.count(dst)) return success();
+    auto a = cast<pypto::TileType>(src.getType()).getShape();
+    auto b = cast<pypto::TileType>(dst.getType()).getShape();
+    if (a.size() > b.size()) reshapeSources.try_emplace(op, a.begin(), a.end());
+    rememberLoadWindow(op, a, b);
+    if (isScalarRowStoreView(op, a, b)) {
+      scalarRowStoreViews.insert(op);
+      return join(axes[src][0], axes[dst][1]);
+    }
+    if (isSingletonColumnView(op)) {
+      requiredAlignments.emplace_back(axes[src][0], allocationUnit(cast<TileType>(src.getType()).getElementType()));
+      return join(axes[src][0], axes[dst][0]);
+    }
+    if (a == ArrayRef<int64_t>({1}) && b == ArrayRef<int64_t>({1, 1})) {
+      return join(axes[src][0], axes[dst][1]);
+    }
+    if (a == ArrayRef<int64_t>({1, 1}) && b == ArrayRef<int64_t>({1})) {
+      unsigned retained = src.getDefiningOp<pypto::LoadOp>() ? 1 : 0;
+      return join(axes[src][retained], axes[dst][0]);
+    }
+    if (a == b) return equalShapes(ValueRange{src, dst});
+    if (canReassociateBroadcastPrefix(op, a, b)) {
+      reassociatedBroadcasts.insert(op);
+      return join(axes[src].back(), axes[dst].back());
+    }
+    return joinNonUnitReshapeAxes(src, dst, a, b);
   }
 
   LogicalResult collectRowReductionConstraints(pypto::ReductionOp op) {
@@ -563,12 +665,21 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     std::swap(mapped[transpose.getI()], mapped[transpose.getJ()]);
     for (auto [a, b] : llvm::zip(mapped, axes[dst]))
       if (failed(join(a, b))) return failure();
+    auto resultType = cast<TileType>(dst.getType());
+    if (resultType.getRank() == 2 && resultType.getElementType().isBF16())
+      requiredAlignments.emplace_back(axes[dst].back(), allocationUnit(resultType.getElementType()));
     return success();
   }
 
   LogicalResult collectConstraints(Operation *op) {
     if (auto reduction = dyn_cast<pypto::ReductionOp>(op)) return collectRowReductionConstraints(reduction);
     if (auto transpose = dyn_cast<pypto::TransposeOp>(op)) return collectTransposeConstraints(transpose);
+    if (auto assign = dyn_cast<pypto::AssignOp>(op)) {
+      if (isAccumulatorSlot(assign.getDest()) && assign->hasAttr("valid_size") &&
+          assign.getDest().getType() == assign.getValue().getType())
+        return equalShapes(assign->getOperands());
+      return success();
+    }
     // These families require all tile operands/results to share one shape.
     // Broadcast vectors instead constrain only their non-broadcast axis.
     if (isSameShapeOp(op)) {
@@ -597,10 +708,36 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     return rowKeepDims;
   }
 
+  static bool isAccumulatorSlot(Value value) {
+    if (!value.getDefiningOp<pypto::CreateTileOp>()) return false;
+    auto tile = cast<TileType>(value.getType());
+    return tile.hasStaticShape() && tile.getRank() == 1 && llvm::any_of(value.getUses(), [](OpOperand &use) {
+             auto assign = dyn_cast<pypto::AssignOp>(use.getOwner());
+             return assign && use.getOperandNumber() == 0 && assign->hasAttr("valid_size");
+           });
+  }
+
+  void isolateAccumulatorInitializers() {
+    SmallVector<pypto::AssignOp> assignments;
+    getOperation().walk([&](pypto::AssignOp assign) {
+      Value value = assign.getValue();
+      if (!value.hasOneUse() && value.getDefiningOp<pypto::TileFullOp>() && assign->hasAttr("valid_size") &&
+          value.getType() == assign.getDest().getType() && isAccumulatorSlot(assign.getDest()))
+        assignments.push_back(assign);
+    });
+    for (auto assign : assignments) {
+      // Rebinding an accumulator can reuse and update its initializer's
+      // storage. Each slot must receive a fresh tile.
+      OpBuilder builder(assign);
+      auto *full = builder.clone(*assign.getValue().getDefiningOp());
+      assign.getValueMutable().set(full->getResult(0));
+    }
+  }
+
   void solveShapes(ArrayRef<Operation *> ops) {
     // Supported element widths give power-of-two alignment units, so their
-    // maximum satisfies every allocation sharing an axis. Loads and casts
-    // seed rounding for their own dtype. Growth on a shared axis can then
+    // maximum satisfies every allocation sharing an axis. Loads, full tiles,
+    // and casts seed rounding for their own dtype. Growth on a shared axis can then
     // activate further requirements.
     SmallVector<int64_t> alignment(parents.size(), 1);
     SmallVector<SmallVector<unsigned>> dependents(parents.size());
@@ -612,7 +749,9 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       pending.push_back(group);
     }
     for (Operation *op : ops) {
-      if (!isa<pypto::LoadOp, pypto::TileFullOp, pypto::CastOp>(op)) continue;
+      if (!isa<pypto::LoadOp, pypto::TileFullOp, pypto::CastOp>(op) &&
+          !(isa<pypto::CreateTileOp>(op) && isAccumulatorSlot(op->getResult(0))))
+        continue;
       Value value = op->getResult(0);
       if (!axes.count(value) || axes[value].empty()) continue;
       auto type = cast<pypto::TileType>(value.getType());
@@ -623,15 +762,19 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       if (isa<pypto::CastOp>(op) && rowKeepDims[last]) continue;
       int64_t unit = allocationUnit(element);
       alignment[last] = std::max(alignment[last], unit);
-      if (isa<pypto::LoadOp, pypto::CastOp>(op) && type.getShape().back() > 0 &&
-          type.getShape().back() % unit != 0)
-        pending.push_back(last);
+      bool canRound = !isa<pypto::TileFullOp>(op) || type.hasStaticShape();
+      if (canRound && type.getShape().back() > 0 && type.getShape().back() % unit != 0) pending.push_back(last);
       for (auto [axis, old] : llvm::zip(axes[value], type.getShape())) {
         unsigned group = root(axis);
         dependents[group].push_back(last);
         if (bounds[group] != old) pending.push_back(last);
       }
     }
+    propagateAlignedBounds(alignment, dependents, pending);
+  }
+
+  void propagateAlignedBounds(ArrayRef<int64_t> alignment, ArrayRef<SmallVector<unsigned>> dependents,
+                              SmallVectorImpl<unsigned> &pending) {
     while (!pending.empty()) {
       unsigned group = pending.pop_back_val();
       int64_t old = bounds[group], unit = alignment[group];
@@ -667,6 +810,10 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
             (prefixSize(src) < 0 || prefixSize(src) == prefixSize(dst)) &&
             llvm::equal(src.drop_back(), planned.drop_back()) &&
             planned.back() == dst.back())
+          continue;
+        auto target = ArrayRef<int64_t>(shapes[view.getResult()]);
+        if (reassociatedBroadcasts.contains(view) && hasSameReshapePrefix(planned, target) &&
+            llvm::equal(src.drop_back(), planned.drop_back()) && llvm::equal(dst.drop_back(), target.drop_back()))
           continue;
         SmallVector<int64_t> a, b;
         auto nonUnit = [](int64_t dim) { return dim != 1; };
@@ -719,17 +866,33 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     return success();
   }
 
+  static bool hasColExpandWindow(OpOperand &use, ArrayRef<int64_t> shape) {
+    Operation *expand = use.getOwner();
+    if (use.getOperandNumber() != 0 ||
+        !isa<pypto::ColExpandAddOp, pypto::ColExpandSubOp, pypto::ColExpandMulOp, pypto::ColExpandDivOp>(expand))
+      return false;
+    Value result = expand->getResult(0);
+    return llvm::all_of(result.getUsers(), [&](Operation *op) {
+      auto view = dyn_cast<pypto::ReshapeOp>(op);
+      if (!view || view.getResult().getType() != result.getType() || view.getValidExtents().size() != shape.size())
+        return false;
+      return llvm::all_of(llvm::zip(shape, view.getValidExtents()), [](auto pair) {
+        auto [bound, extent] = pair;
+        APInt size;
+        return matchPattern(extent, m_ConstantInt(&size)) && size.getSExtValue() == bound;
+      });
+    });
+  }
+
   void rewriteFullAllocation(pypto::TileFullOp full, TileType type, ArrayRef<int64_t> shape,
                              OpBuilder &builder, llvm::function_ref<SmallVector<Value>(ArrayRef<int64_t>)> constants) {
     Value result = full->getResult(0);
-    // Broadcast carriers already have a valid re-view. Other full tiles
-    // (notably mask-unpack branches) must retain their old valid window.
+    // Preserve the full tile's old window unless a reshape already applies
+    // it, either directly or to a column broadcast's result.
     full->setOperands(constants(shape));
     SmallVector<OpOperand *> uses;
     for (OpOperand &use : result.getUses()) {
-      if (isa<pypto::ReshapeOp>(use.getOwner()) ||
-          use.getOwner()->getName().getStringRef().starts_with("pypto.col_expand_"))
-        continue;
+      if (isa<pypto::ReshapeOp>(use.getOwner()) || hasColExpandWindow(use, type.getShape())) continue;
       uses.push_back(&use);
     }
     if (!uses.empty()) {
@@ -743,13 +906,30 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     }
   }
 
+  static bool inheritsLoadMatrixWindow(pypto::ReshapeOp view, ArrayRef<int64_t> shape) {
+    auto load = view.getSource().getDefiningOp<pypto::LoadOp>();
+    if (!load || shape.size() != 2) return false;
+    auto source = cast<TileType>(view.getSource().getType()).getShape();
+    auto valid = load.getValidExtents();
+    // Dropping leading unit dimensions preserves the loaded matrix and its valid rows and columns.
+    return source.size() > 2 && source.take_back(2) == shape && valid.size() == source.size() &&
+           llvm::all_of(source.drop_back(2), [](int64_t size) { return size == 1; }) &&
+           llvm::all_of(valid.drop_back(2), [](Value size) { return matchPattern(size, m_One()); });
+  }
+
+  static bool needsRowExpansion(pypto::ReshapeOp view, ArrayRef<int64_t> original, ArrayRef<int64_t> shape) {
+    auto source = dyn_cast<TileType>(view.getSource().getType());
+    return !isSingletonColumnView(view) && original.size() == 2 && original.front() == 1 && shape.front() > 1 &&
+           view.getSource().getDefiningOp() && source && source.getRank() > 0 &&
+           source.getShape().back() == shape.back() &&
+           llvm::all_of(source.getShape().drop_back(), [](int64_t dim) { return dim == 1; });
+  }
+
   LogicalResult rewriteReshapeAllocation(pypto::ReshapeOp view, Value result, pypto::TileType type,
                                           ArrayRef<int64_t> shape, OpBuilder &builder,
                                           llvm::function_ref<SmallVector<Value>(ArrayRef<int64_t>)> constants) {
     auto original = type.getShape();
-    if (!isSingletonColumnView(view) && original.size() == 2 && original.front() == 1 && shape.front() > 1 &&
-        view.getSource().getDefiningOp() && isa<TileType>(view.getSource().getType()) &&
-        cast<TileType>(view.getSource().getType()).getRank() == 1) {
+    if (needsRowExpansion(view, original, shape)) {
       SmallVector<int64_t> rowShape{1, shape.back()};
       view.getExtentsMutable().assign(constants(rowShape));
       result.setType(TileType::get(&getContext(), type.getElementType(), rowShape));
@@ -789,9 +969,18 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     }
     // PL reshape preserves the row sum's valid region through unit axes.
     // The old physical result shape can be larger than that region.
-    if (view.getValidExtents().empty() && !inheritsRowReductionValidExtents(view.getSource()) &&
-        !isSingletonColumnView(view))
-      view.getValidExtentsMutable().assign(constants(type.getShape()));
+    if (scalarRowStoreViews.contains(view)) {
+      view.getValidExtentsMutable().assign(constants(original));
+    } else if (view.getValidExtents().empty() && !inheritsRowReductionValidExtents(view.getSource()) &&
+               !isSingletonColumnView(view) && !reassociatedBroadcasts.contains(view) &&
+               !inheritsLoadMatrixWindow(view, shape)) {
+      auto window = loadWindows.find(view);
+      if (window == loadWindows.end()) {
+        view.getValidExtentsMutable().assign(constants(original));
+      } else {
+        view.getValidExtentsMutable().assign(window->second);
+      }
+    }
     view.getExtentsMutable().assign(constants(shape));
     return success();
   }
@@ -826,16 +1015,23 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
 
   void rewriteRowReductionScratch(pypto::ReductionOp op) {
     Value input = op.getVector();
-    auto inputType = cast<TileType>(input.getType());
+    auto inputType = dyn_cast<TileType>(input.getType());
     auto scratch = op.getScratch().getDefiningOp<pypto::CreateTileOp>();
+    if (!inputType || !inputType.hasStaticShape() || !scratch) return;
     auto type = scratch.getResult().getType();
+    if (!type.hasStaticShape() || inputType.getRank() != type.getRank() || type.getRank() < 2) return;
     auto oldShape = type.getShape();
     auto inputShape = inputType.getShape();
-    Shape shape{std::max(oldShape[0], inputShape[0]), std::max(oldShape[1], inputShape[1])};
+    if (type.getRank() > 2 && oldShape.drop_back() != inputShape.drop_back()) return;
+    Shape shape;
+    for (auto [old, bound] : llvm::zip(oldShape, inputShape)) shape.push_back(std::max(old, bound));
     int64_t unit = allocationUnit(type.getElementType());
-    shape[1] = llvm::alignTo(shape[1], unit);
-    ValueRange valid = materializeValidExtents(input);
-    if (valid.size() != 2) valid = scratch.getValidExtents();
+    shape.back() = llvm::alignTo(shape.back(), unit);
+    ValueRange valid = scratch.getValidExtents();
+    if (type.getRank() == 2) {
+      ValueRange inputValid = materializeValidExtents(input);
+      if (inputValid.size() == 2) valid = inputValid;
+    }
     if (oldShape == ArrayRef<int64_t>(shape) && llvm::equal(valid, scratch.getValidExtents())) return;
 
     OpBuilder builder(op);
@@ -854,9 +1050,9 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       if (!isSameShapeOp(op) && !isa<pypto::TransposeOp>(op) && !op->getName().getStringRef().contains("_expand_") &&
           llvm::any_of(it->second, [](int64_t dim) { return dim < 0; }))
         return op->emitError("shape alignment requires static allocation bounds");
-      if (!isSameShapeOp(op) && !isa<pypto::LoadOp, pypto::TileFullOp,
-                                 pypto::ReshapeOp, pypto::TransposeOp, pypto::SliceOp>(op) &&
-          !op->getName().getStringRef().contains("_expand_") &&
+      if (!isSameShapeOp(op) &&
+          !isa<pypto::LoadOp, pypto::TileFullOp, pypto::ReshapeOp, pypto::TransposeOp, pypto::SliceOp>(op) &&
+          !isAccumulatorSlot(result) && !op->getName().getStringRef().contains("_expand_") &&
           !llvm::is_contained(rowReductions, dyn_cast<pypto::ReductionOp>(op)))
         return op->emitError("shape alignment reached an unsupported producer");
       if (failed(checkReshapeUsers(result, type.getShape()))) return failure();
@@ -867,13 +1063,87 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     return success();
   }
 
+  static Shape getCropWindow(ArrayRef<int64_t> source, ValueRange valid, ArrayRef<int64_t> target,
+                             ArrayRef<unsigned> projection) {
+    if (projection.empty()) return {};
+    Shape window(source.size(), 1);
+    for (auto [axis, size] : llvm::enumerate(source)) {
+      auto retained = llvm::find(projection, axis);
+      if (retained == projection.end()) {
+        if (valid.size() == source.size() && !matchPattern(valid[axis], m_One())) return {};
+        continue;
+      }
+      auto resultAxis = std::distance(projection.begin(), retained);
+      window[axis] = target[resultAxis];
+      if (window[axis] > size) return {};
+    }
+    return window;
+  }
+
+  void cropPaddedReshape(pypto::ReshapeOp view) {
+    auto it = reshapeSources.find(view);
+    if (it == reshapeSources.end()) return;
+    auto source = cast<TileType>(view.getSource().getType());
+    auto target = cast<TileType>(view.getResult().getType());
+    if (!source.hasStaticShape() || !target.hasStaticShape() ||
+        getStaticNumElements(source.getShape()) == getStaticNumElements(target.getShape()))
+      return;
+    ValueRange valid = materializeValidExtents(view.getSource());
+    Shape logical = it->second;
+    if (valid.size() == logical.size()) {
+      for (auto [axis, extent] : llvm::enumerate(valid))
+        if (matchPattern(extent, m_One())) logical[axis] = 1;
+    }
+    // A unit axis that acquired padding still contributes a single logical
+    // plane. Prefer keeping the minor axis when several unit axes are equal.
+    Shape resultShape(target.getShape());
+    for (auto [axis, extent] : llvm::enumerate(view.getValidExtents()))
+      if (matchPattern(extent, m_One())) resultShape[axis] = 1;
+    auto projection = projectUnitAxes(logical, resultShape, true);
+    auto window = getCropWindow(source.getShape(), valid, target.getShape(), projection);
+    if (window.empty()) {
+      projection = projectUnitAxes(logical, resultShape, false);
+      window = getCropWindow(source.getShape(), valid, target.getShape(), projection);
+    }
+    if (window.empty()) return;
+    Shape dropped;
+    for (unsigned axis : llvm::seq<unsigned>(source.getRank()))
+      if (!llvm::is_contained(projection, axis)) dropped.push_back(axis);
+    OpBuilder builder(view);
+    Value zero = builder.create<arith::ConstantIndexOp>(view.getLoc(), 0);
+    Value input = view.getSource();
+    auto physical = source.getShape();
+    // PyPTO's slice operates on 2D tiles. Drop already-unit leading axes
+    // before cropping the inner plane.
+    if (physical.size() == 3 && physical.front() == 1 && !dropped.empty() && dropped.front() == 0) {
+      auto inner = TileType::get(&getContext(), source.getElementType(), physical.drop_front());
+      input = builder.create<pypto::ReshapeOp>(view.getLoc(), inner, input, ValueRange{}, ValueRange{});
+      window.erase(window.begin());
+      dropped.erase(dropped.begin());
+      for (int64_t &axis : dropped) --axis;
+    }
+    SmallVector<Value> offsets(window.size(), zero);
+    Value cropped = builder.create<pypto::SliceOp>(view.getLoc(), target, input, builder.getDenseI64ArrayAttr(window),
+                                                   offsets, builder.getDenseI64ArrayAttr(dropped));
+    view.getSourceMutable().set(cropped);
+  }
+
   void runOnOperation() override {
     shapes.clear();
     axes.clear();
+    loadWindows.clear();
+    reshapeSources.clear();
+    reassociatedBroadcasts.clear();
+    scalarRowStoreViews.clear();
     parents.clear();
     bounds.clear();
     requiredAlignments.clear();
     rowReductions.clear();
+    isolateAccumulatorInitializers();
+    // Full tiles allocate private storage and have no observable unused results.
+    getOperation().walk([](pypto::TileFullOp full) {
+      if (full->use_empty()) full.erase();
+    });
     SmallVector<Operation *> ops;
     getOperation().walk([&](Operation *op) {
       ops.push_back(op);
@@ -901,6 +1171,11 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       return;
     }
     for (auto reduction : rowReductions) rewriteRowReductionScratch(reduction);
+    getOperation().walk([&](pypto::ReductionOp reduction) {
+      auto input = dyn_cast<TileType>(reduction.getVector().getType());
+      if (input && input.getRank() > 2 && reduction.getAxis() == ReduceAxis::row) rewriteRowReductionScratch(reduction);
+    });
+    getOperation().walk([&](pypto::ReshapeOp view) { cropPaddedReshape(view); });
     getOperation().walk([](pypto::StoreOp store) { materializeValidExtents(store.getValue()); });
     if (getOperation()
           .walk([](Operation *op) {

@@ -941,8 +941,16 @@ static std::optional<SmallVector<Value>> tileValidExtents(Value tile, unsigned d
     if (!valid.empty()) {
       return SmallVector<Value>(valid);
     }
-    if (cast<ShapedType>(tile.getType()).getRank() == cast<ShapedType>(reshape.getSource().getType()).getRank()) {
+    auto source = cast<ShapedType>(reshape.getSource().getType());
+    auto result = cast<ShapedType>(tile.getType());
+    if (result.getRank() == source.getRank()) {
       return tileValidExtents(reshape.getSource(), depth + 1);
+    }
+    if (result.getRank() == 1 && source.getRank() == 2 && source.getDimSize(0) == 1 &&
+        source.getDimSize(1) == result.getDimSize(0)) {
+      auto window = tileValidExtents(reshape.getSource(), depth + 1);
+      if (window && window->size() == 2 && constIndexValue(window->front()) == 1)
+        return SmallVector<Value>{window->back()};
     }
     return std::nullopt;
   }
@@ -2537,8 +2545,18 @@ static Value createLiftedVectorView(npuvector::BroadcastOp op, Type type, ValueR
   if (resultType.isDynamicDim(axis)) {
     auto indices = extentOperandIndices(resultType, op.getDynamicSizes().size());
     if (succeeded(indices)) {
-      valid.assign(extents.begin(), extents.end());
-      valid[axis] = op.getDynamicSizes()[*(*indices)[axis]];
+      Value requested = op.getDynamicSizes()[*(*indices)[axis]];
+      Value input = mapped(rewriter, op.getSource());
+      auto tile = dyn_cast<pypto::TileType>(input.getType());
+      auto window = tileValidExtents(input);
+      // [R] -> [R, 1] inherits the row count when the allocation and valid extent both match.
+      bool inherit = axis == 0 && tile && tile.getRank() == 1 && tile.hasStaticShape() &&
+                     constIndexValue(extents[axis]) == tile.getDimSize(0) && window && window->size() == 1 &&
+                     window->front() == mapped(rewriter, requested);
+      if (!inherit) {
+        valid.assign(extents.begin(), extents.end());
+        valid[axis] = requested;
+      }
     }
   }
   return rewriter.create<pypto::ReshapeOp>(op.getLoc(), pyptoExtentType(type, extents),
