@@ -1182,6 +1182,20 @@ static Attribute shapeListArg(bool staticList, ArrayRef<int64_t> shape, ValueRan
   return buildOffsetsArg(rewriter, extents, operands);
 }
 
+static bool isIdentityFillPadView(pypto::ReshapeOp op, ArrayRef<int64_t> shape) {
+  if (shape.size() != 2 || op.getSource().getType() != op.getResult().getType() ||
+      !op.getSource().getDefiningOp<pypto::FillPadExpandOp>() || llvm::any_of(shape, ShapedType::isDynamic))
+    return false;
+  ValueRange extents = op.getExtents();
+  if (extents.empty()) return true;
+  if (extents.size() != shape.size()) return false;
+  return llvm::all_of(llvm::zip(extents, shape), [](auto dim) {
+    auto [extent, bound] = dim;
+    auto constant = extent.template getDefiningOp<arith::ConstantIndexOp>();
+    return constant && constant.value() == bound;
+  });
+}
+
 /// Rewrites `pypto.reshape` into `pl.reshape(src, [shape])`. Handles both
 /// the spike tile form and the pipeline form, where the intermediate
 /// layer keeps the source result type (vector/memref) until this stage.
@@ -1252,11 +1266,16 @@ class ReshapeOpPattern : public OpConversionPattern<pypto::ReshapeOp> {
       sliceResultType = getTypeConverter()->convertType(
           pypto::TileType::get(getElementTypeOrSelf(op.getResult().getType()), sliceShape));
     }
-    auto reshaped = rewriter.create<emitpy::CallOpaqueOp>(
-        op.getLoc(), sliceResultType, "pl.reshape", ValueRange(operands),
-        rewriter.getArrayAttr({rewriter.getIndexAttr(0), firstShapeArg}),
-        rewriter.getArrayAttr({rewriter.getStringAttr(""), rewriter.getStringAttr("")}));
-    SmallVector<Value> sliceOperands{reshaped.getResult(0)};
+    Value sliceSource = adaptor.getSource();
+    if (!isIdentityFillPadView(op, shape)) {
+      sliceSource =
+        rewriter
+          .create<emitpy::CallOpaqueOp>(op.getLoc(), sliceResultType, "pl.reshape", ValueRange(operands),
+                                        rewriter.getArrayAttr({rewriter.getIndexAttr(0), firstShapeArg}),
+                                        rewriter.getArrayAttr({rewriter.getStringAttr(""), rewriter.getStringAttr("")}))
+          .getResult(0);
+    }
+    SmallVector<Value> sliceOperands{sliceSource};
     // The slice window carries the physical (padded) extent of every result
     // dimension, exactly like the `shapes` argument of a dynamic load. The
     // reshape result type may hold `?` dims whose ShapedType sentinel must

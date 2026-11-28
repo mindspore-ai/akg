@@ -219,6 +219,7 @@ struct MiddleLevelTileBoundsParams {
   Value prevTilesize;
   mutable mlir::scf::ForOp prevLoop;
   bool escapeReduceIterArgs;
+  Value outerTileCoord;
 };
 
 static LoopBounds buildNoSplitBounds(const BuildContext &bc, const NoSplitBoundsParams &params);
@@ -1801,6 +1802,30 @@ static LoopBounds createFirstLevelTileLoopBounds(const BuildContext &bc, const F
   return bounds;
 }
 
+// A partial outer transpose tile can contain fewer subtiles than a full one.
+// Visiting the excess subtiles would vectorize an empty scalar iteration space.
+static Value getTransposeSubtileCount(const BuildContext &bc, const MiddleLevelTileBoundsParams &params,
+                                      int64_t outerSize, int64_t innerSize) {
+  auto constant = [&](int64_t n) { return getOrCreateConstantStatic(bc.loc, n, bc.builder, bc.constantCache); };
+  assert(innerSize != 0 && "constant inner tile size must be nonzero");
+  int64_t fullCount = (outerSize + innerSize - 1) / innerSize;
+  auto loop = params.origLoop;
+  auto extent = getConstantIndexValue(loop.getUpperBound());
+  if (!params.outerTileCoord || !extent || *extent <= 0 || outerSize <= 0 || innerSize < 0 ||
+      getConstantIndexValue(loop.getLowerBound()) != 0 || getConstantIndexValue(loop.getStep()) != 1 ||
+      loop.getNumResults() != 0 || isReductionLoop(loop))
+    return constant(fullCount);
+  int64_t tail = *extent % outerSize;
+  int64_t tailCount = ceilDivPositive(tail, innerSize);
+  if (tail == 0 || tailCount == fullCount) return constant(fullCount);
+  auto func = loop->getParentOfType<func::FuncOp>();
+  if (!func || !func->hasAttr(kOperatorTypeStr) || CommonUtils::getOperatorType(func) != OperatorTemplate::Transpose)
+    return constant(fullCount);
+  Value last = constant(*extent / outerSize);
+  Value isLast = bc.builder.create<arith::CmpIOp>(bc.loc, arith::CmpIPredicate::eq, params.outerTileCoord, last);
+  return bc.builder.create<arith::SelectOp>(bc.loc, isLast, constant(tailCount), constant(fullCount));
+}
+
 // Helper: Create bounds for middle level tile loop
 static LoopBounds createMiddleLevelTileLoopBounds(const BuildContext &bc, const MiddleLevelTileBoundsParams &params) {
   const auto &loc = bc.loc;
@@ -1827,9 +1852,7 @@ static LoopBounds createMiddleLevelTileLoopBounds(const BuildContext &bc, const 
   if (prevTilesize == curTilesize) {
     bounds.ub = getOrCreateConstantStatic(loc, 1, builder, constantCache);
   } else if (prevConst && curConst && curConst.value() != 0) {
-    // Both are compile-time constants: compute ceildiv statically
-    int64_t ubVal = (prevConst.value() + curConst.value() - 1) / curConst.value();
-    bounds.ub = getOrCreateConstantStatic(loc, ubVal, builder, constantCache);
+    bounds.ub = getTransposeSubtileCount(bc, params, *prevConst, *curConst);
   } else {
     // curTilesize is dynamic: compute ceildiv dynamically
     auto ceildivMap =
@@ -2109,7 +2132,8 @@ static bool buildLoopBoundsForTileLevel(const BuildContext &bc, const TileLevelB
 
   bounds = createMiddleLevelTileLoopBounds(
     BuildContext{loc, loopBuilder, constantCache},
-    {origLoop, tileSizeValues[curTile], tileSizeValues[lastTile], prevLoop, escapeReduceIterArgs});
+    {origLoop, tileSizeValues[curTile], tileSizeValues[lastTile], prevLoop, escapeReduceIterArgs,
+     i == 1 && in.tileLevelInfo[j].size() == 1 ? in.tileLevelInfo[j].front().first : Value()});
   return true;
 }
 
