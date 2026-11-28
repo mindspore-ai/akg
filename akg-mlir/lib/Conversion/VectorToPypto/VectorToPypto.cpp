@@ -209,16 +209,20 @@ static std::optional<int64_t> constIndexValue(Value idx) {
   return std::nullopt;
 }
 
-/// PTOAS allocates tiles in whole 32-byte rows: a constant tile extent is
-/// rounded up so `extent * elemBytes` is a multiple of 32. Only the
-/// allocation is padded -- the valid shape still bounds the data actually
-/// moved and computed, so tail iterations stay within the source buffer.
-static int64_t alignExtentTo32B(int64_t extent, unsigned elemBytes) {
-  if (elemBytes == 0 || extent <= 0) {
-    return extent;
+/// Maps axes to operands in either the full-rank or dynamic-axes-only form.
+static FailureOr<SmallVector<std::optional<unsigned>>> extentOperandIndices(ShapedType type, size_t count) {
+  auto rank = static_cast<size_t>(type.getRank());
+  if (count != rank && count != static_cast<size_t>(type.getNumDynamicDims())) {
+    return failure();
   }
-  int64_t bytes = extent * static_cast<int64_t>(elemBytes);
-  return llvm::alignTo(bytes, 32) / static_cast<int64_t>(elemBytes);
+  SmallVector<std::optional<unsigned>> indices(rank);
+  unsigned operand = 0;
+  for (auto [axis, size] : llvm::enumerate(type.getShape())) {
+    if (count == rank || ShapedType::isDynamic(size)) {
+      indices[axis] = operand++;
+    }
+  }
+  return indices;
 }
 
 /// Extracts the constant integer of a mixed static/dynamic entry, or nullopt
@@ -277,26 +281,10 @@ static void replaceWithSliceOp(Operation *op, Value source, Value result, ArrayR
                                               mapped(rewriter, ValueRange(offsetValues)), dropDimsAttr);
 }
 
-// Align only the allocation; consumers retain their existing shape handling.
-static pypto::TileFullOp createAlignedTileFull(Location loc, Type type, StringAttr value, ValueRange extents,
+static pypto::TileFullOp createTileFull(Location loc, Type type, StringAttr value, ValueRange extents,
                                                ConversionPatternRewriter &rewriter) {
   auto shaped = cast<ShapedType>(pyptoExtentType(type, extents));
-  SmallVector<int64_t> shape(shaped.getShape());
-  SmallVector<Value> allocation(extents);
-  if (!shape.empty()) {
-    int64_t tail = extents.empty() ? shape.back() : constIndexValue(extents.back()).value_or(ShapedType::kDynamic);
-    Type elemType = shaped.getElementType();
-    // BOOL occupies one byte; index lowers to INT64.
-    unsigned elemBits = isa<IndexType>(elemType) ? 64 : elemType.getIntOrFloatBitWidth();
-    int64_t aligned = alignExtentTo32B(tail, (elemBits + 7) / 8);
-    if (aligned != tail) {
-      shape.back() = aligned;
-      if (!allocation.empty()) {
-        allocation.back() = rewriter.create<arith::ConstantIndexOp>(loc, aligned);
-      }
-    }
-  }
-  return rewriter.create<pypto::TileFullOp>(loc, shaped.clone(shape), value, allocation);
+  return rewriter.create<pypto::TileFullOp>(loc, shaped, value, extents);
 }
 
 /// Creates a scratch tile (`pypto.create_tile`); convert-pypto-to-emitpy
@@ -304,12 +292,7 @@ static pypto::TileFullOp createAlignedTileFull(Location loc, Type type, StringAt
 /// target_memory=pl.MemorySpace.Vec)`.
 static Value createTmpTile(ConversionPatternRewriter &rewriter, Location loc, ArrayRef<int64_t> shape, Type elemType) {
   assert(pyptoDtypeName(elemType) && "caller validated the element type");
-  SmallVector<int64_t> allocation(shape);
-  unsigned elemBits = isa<IndexType>(elemType) ? 64 : elemType.getIntOrFloatBitWidth();
-  if (!allocation.empty()) {
-    allocation.back() = alignExtentTo32B(allocation.back(), (elemBits + 7) / 8);
-  }
-  auto type = pypto::TileType::get(rewriter.getContext(), elemType, allocation);
+  auto type = pypto::TileType::get(rewriter.getContext(), elemType, shape);
   return rewriter.create<pypto::CreateTileOp>(loc, type, ValueRange{}).getResult();
 }
 
@@ -344,74 +327,7 @@ thread_local AllocationCache *AllocationQueryScope::current = nullptr;
 
 static std::optional<SmallVector<int64_t>> tileAllocationShape(Value v, unsigned depth = 0);
 
-/// One partial reduction a tile flows into: the axes that survive the
-/// fold must carry whole 32-byte rows in the reduction's result dtype
-/// (the output tile is laid out `[rows, 1]` col-major or `[1, cols]`
-/// row-major, so a surviving axis becomes the contiguous one), so the
-/// chain's allocation pads those axes by the result's element size
-/// instead of the tile's own -- cross-dtype chains then agree on one
-/// padded extent at their combining ops.
-struct ReductionAxisPad {
-  SmallVector<unsigned> axes;
-  unsigned resultElemBytes = 0;
-};
-
-/// Forward walk from a tile value through the allocation-keeping
-/// element-wise chain collecting every partial reduction it reaches;
-/// see the definition below `keepsOperandAllocation`. Cycle-safe like
-/// `collectSiblingAllocationBounds` below: merge edges between the
-/// operands they combine form cycles a plain recursion never exits.
-static void collectReductionAxisPadsImpl(Value v, unsigned depth, SmallVectorImpl<ReductionAxisPad> &pads,
-                                          DenseSet<Value> &visited);
-static void collectReductionAxisPads(Value v, unsigned depth, SmallVectorImpl<ReductionAxisPad> &pads);
-
-/// The allocation extent for one tile axis: the contiguous (last) axis
-/// pads to whole 32-byte rows in the tile's own dtype, and an axis that
-/// survives a downstream partial reduction pads to whole rows in that
-/// reduction's result dtype -- the larger of the two when both apply, so
-/// cross-dtype chains sharing a reduction agree on one extent. Other
-/// leading axes keep their raw extent.
-static int64_t padAllocationExtent(int64_t extent, unsigned axis, unsigned rank, unsigned elemBytes,
-                                   ArrayRef<ReductionAxisPad> pads) {
-  int64_t aligned = extent;
-  if (axis + 1 == rank && elemBytes) {
-    aligned = alignExtentTo32B(aligned, elemBytes);
-  }
-  for (const auto &pad : pads) {
-    if (llvm::is_contained(pad.axes, axis) && pad.resultElemBytes) {
-      aligned = std::max(aligned, alignExtentTo32B(aligned, pad.resultElemBytes));
-    }
-  }
-  return aligned;
-}
-
-/// Statically-known bounds (`maxSizes`/`paddedShapes`) with the
-/// contiguous (last) axis and any reduction-surviving axis padded to
-/// whole 32-byte rows the way the allocation will be; fails when a
-/// bound is dynamic or the arity does not match the type's rank.
-static std::optional<SmallVector<int64_t>> alignAllocationBounds(Value result, Type type, ValueRange bounds) {
-  auto shaped = dyn_cast<ShapedType>(type);
-  if (!shaped || bounds.size() != static_cast<size_t>(shaped.getRank())) {
-    return std::nullopt;
-  }
-  unsigned elemBytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-  SmallVector<ReductionAxisPad> pads;
-  collectReductionAxisPads(result, 0, pads);
-  SmallVector<int64_t> aligned;
-  aligned.reserve(bounds.size());
-  for (auto [index, bound] : llvm::enumerate(bounds)) {
-    auto value = constIndexValue(bound);
-    if (!value) {
-      return std::nullopt;
-    }
-    // Only the contiguous axis and the reduction-surviving axes carry
-    // whole-32-byte-row padding, mirroring what the allocation sites
-    // do; other leading axes keep their raw bounds so cross-dtype
-    // tiles with equal extents stay shape-compatible.
-    aligned.push_back(padAllocationExtent(*value, index, bounds.size(), elemBytes, pads));
-  }
-  return aligned;
-}
+static AllocationShape extentListAllocationShape(Value v, ValueRange extents);
 
 /// A partial reduction's result keeps the input's allocation on the
 /// surviving axes: the folded axis is 1 in the keepdim form, or dropped
@@ -480,392 +396,6 @@ static bool keepsOperandAllocation(Operation *def) {
 /// the chain casts down to 4-byte elements (560B). Both the unconverted
 /// arith / npuvector and the converted pypto spellings appear because
 /// patterns run in arbitrary order.
-static std::optional<unsigned> castResultElemBytes(Operation *op) {
-  if (!isa<arith::ExtFOp, arith::TruncFOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::SIToFPOp,
-           arith::UIToFPOp, arith::FPToSIOp, arith::FPToUIOp, npuvector::ExtFOp, npuvector::TruncFOp,
-           npuvector::ExtSIOp, npuvector::ExtUIOp, npuvector::TruncIOp, npuvector::SIToFPOp, npuvector::UIToFPOp,
-           npuvector::FPToSIOp, npuvector::FPToUIOp, pypto::CastOp>(op)) {
-    return std::nullopt;
-  }
-  auto shaped = dyn_cast<ShapedType>(op->getResult(0).getType());
-  if (!shaped) {
-    return std::nullopt;
-  }
-  unsigned bytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-  return bytes ? std::optional<unsigned>(bytes) : std::nullopt;
-}
-
-/// A broadcast preserves row-alignment requirements when its source's
-/// contiguous axis remains the result's contiguous axis without expanding
-/// that logical dimension. Other broadcast axes do not constrain the source.
-static bool broadcastPreservesContiguousAxis(Value source, Operation *user) {
-  if (!isa<npuvector::BroadcastOp, vector::BroadcastOp>(user)) {
-    return false;
-  }
-  auto sourceType = dyn_cast<ShapedType>(source.getType());
-  auto resultType = dyn_cast<ShapedType>(user->getResult(0).getType());
-  if (!sourceType || !resultType || sourceType.getRank() == 0 || resultType.getRank() == 0) {
-    return false;
-  }
-  int64_t sourceLast = sourceType.getShape().back();
-  int64_t resultLast = resultType.getShape().back();
-  // Two dynamic dimensions do not prove equal runtime valid extents.
-  if (ShapedType::isDynamic(sourceLast) || ShapedType::isDynamic(resultLast) || sourceLast != resultLast) {
-    return false;
-  }
-  if (auto broadcast = dyn_cast<npuvector::BroadcastOp>(user)) {
-    ArrayRef<int64_t> dims = broadcast.getDimension();
-    return dims.size() == sourceType.getRank() && dims.back() == static_cast<int64_t>(resultType.getRank() - 1);
-  }
-  // vector.broadcast aligns its source axes with the trailing result axes.
-  return true;
-}
-
-/// Forward walk from a tile value collecting the narrowest result dtype
-/// width a cast chain downstream of it produces, or nullopt when no cast
-/// consumes the chain. A cast keeps the source tile's allocation while
-/// re-typing it (the frontend's `DeduceTileCastType`), so an allocation
-/// padded for one dtype must stay 32-byte aligned at every narrower dtype
-/// the chain later narrows to: a full allocated as INT32 over [2704] lays
-/// aligned rows, yet the FP16-then-INT8 casts consuming it inherit
-/// 2704-byte INT8 rows, which `pto.alloc_tile` rejects. The walk falls
-/// through casts the way the reduction-axis one does, over the same
-/// `keepsOperandAllocation` chain; depth-limited and cycle-guarded the
-/// same way too.
-static void collectCastChainMinElemBytesImpl(Value v, unsigned depth, std::optional<unsigned> &minBytes,
-                                             DenseSet<Value> &visited) {
-  if (depth > 256) {
-    return;
-  }
-  if (!visited.insert(v).second) {
-    return;
-  }
-  for (Operation *user : v.getUsers()) {
-    if (auto bytes = castResultElemBytes(user)) {
-      if (!minBytes || *bytes < *minBytes) {
-        minBytes = bytes;
-      }
-    }
-    if (keepsOperandAllocation(user) || broadcastPreservesContiguousAxis(v, user)) {
-      for (Value result : user->getResults()) {
-        collectCastChainMinElemBytesImpl(result, depth + 1, minBytes, visited);
-      }
-    }
-  }
-}
-
-static std::optional<unsigned> castChainMinElemBytes(Value v) {
-  std::optional<unsigned> minBytes;
-  DenseSet<Value> visited;
-  collectCastChainMinElemBytesImpl(v, 0, minBytes, visited);
-  return minBytes;
-}
-
-/// Map a cast's row-alignment requirement across a broadcast's preserved
-/// contiguous axis. In particular, a comparison broadcast before an INT8
-/// cast must pad the compared data before constructing the packed mask.
-static std::optional<ReductionAxisPad> broadcastCastAxisPad(Value source, Operation *user) {
-  if (!broadcastPreservesContiguousAxis(source, user)) {
-    return std::nullopt;
-  }
-  auto minBytes = castChainMinElemBytes(user->getResult(0));
-  if (!minBytes) {
-    return std::nullopt;
-  }
-  ReductionAxisPad pad;
-  pad.axes.push_back(cast<ShapedType>(source.getType()).getRank() - 1);
-  pad.resultElemBytes = *minBytes;
-  return pad;
-}
-
-/// Collects the pad an unconverted partial reduction's output tile
-/// allocation demands. `reduction_dims` names the one folded axis (the
-/// first or the last, the restriction `rewritePartialReduction` imposes);
-/// a full reduction yields a scalar, so no output tile allocation exists
-/// to align.
-static void collectNpuReductionPad(npuvector::ReductionOp reduction, SmallVectorImpl<ReductionAxisPad> &pads) {
-  auto dims = reduction.getReductionDims();
-  auto inputType = dyn_cast<ShapedType>(reduction.getVector().getType());
-  auto resultType = dyn_cast<ShapedType>(reduction->getResult(0).getType());
-  if (!dims || dims->size() != 1 || !inputType || inputType.getRank() < 2 || !resultType) {
-    return;
-  }
-  ReductionAxisPad pad;
-  unsigned rank = inputType.getRank();
-  int64_t dim = (*dims)[0];
-  if (dim == static_cast<int64_t>(rank - 1)) {
-    // row: fold the last axis, every leading axis survives.
-    for (unsigned axis = 0; axis + 1 < rank; ++axis) {
-      pad.axes.push_back(axis);
-    }
-  } else if (dim == 0) {
-    // col: fold the first axis, every trailing axis survives.
-    for (unsigned axis = 1; axis < rank; ++axis) {
-      pad.axes.push_back(axis);
-    }
-  } else {
-    return;
-  }
-  pad.resultElemBytes = resultType.getElementType().getIntOrFloatBitWidth() / 8;
-  if (pad.resultElemBytes) {
-    pads.push_back(std::move(pad));
-  }
-}
-
-/// Collects the pad a converted partial reduction's output tile allocation
-/// demands: `axis` already spells row (fold the last axis) or col (fold the
-/// first axis).
-static void collectPyptoReductionPad(pypto::ReductionOp reduction, SmallVectorImpl<ReductionAxisPad> &pads) {
-  auto inputType = dyn_cast<ShapedType>(reduction.getVector().getType());
-  auto resultType = dyn_cast<ShapedType>(reduction->getResult(0).getType());
-  if (!inputType || inputType.getRank() < 2 || !resultType) {
-    return;
-  }
-  ReductionAxisPad pad;
-  unsigned rank = inputType.getRank();
-  if (reduction.getAxis() == pypto::ReduceAxis::row) {
-    for (unsigned axis = 0; axis + 1 < rank; ++axis) {
-      pad.axes.push_back(axis);
-    }
-  } else {
-    for (unsigned axis = 1; axis < rank; ++axis) {
-      pad.axes.push_back(axis);
-    }
-  }
-  pad.resultElemBytes = resultType.getElementType().getIntOrFloatBitWidth() / 8;
-  if (pad.resultElemBytes) {
-    pads.push_back(std::move(pad));
-  }
-}
-
-/// Forward walk from a tile value collecting every partial reduction it
-/// flows into, through the element-wise/cast/select chain whose
-/// allocation the tile keeps (`keepsOperandAllocation`). Both the
-/// unconverted and the pypto reduction forms appear because patterns run
-/// in arbitrary order. Any other consumer breaks the allocation chain --
-/// the same ops `tileAllocationShape` refuses -- so the walk stops there
-/// and the value stays unpadded; depth-limited like `tileAllocationShape`.
-/// The value may reach a reduction as its vector operand or (on the
-/// unconverted form) its accumulator: both combine into the reduction's
-/// output tile, so both must carry the padded surviving axes.
-static void collectReductionAxisPadsImpl(Value v, unsigned depth, SmallVectorImpl<ReductionAxisPad> &pads,
-                                          DenseSet<Value> &visited) {
-  // The budget must span the fused element-wise chains a scheduler emits:
-  // a 50-input fused sum is ~55 keepsOperandAllocation hops from its head
-  // reads to the loop-carried partial reduction, and any budget that cuts
-  // the walk short leaves the mid-chain reads unpadded, mismatching the
-  // padded tail at compile time. The chain stays linear in practice (one
-  // user per link), so the headroom costs little.
-  if (depth > 256 || !isa<ShapedType>(v.getType())) {
-    return;
-  }
-  // Merge edges form cycles between the operands they combine (each
-  // operand's walk reaches the other) and diamonds through shared
-  // results, so a plain recursion revisits values forever. The pads
-  // merge is a per-axis max, so one visit per value is enough.
-  if (!visited.insert(v).second) {
-    return;
-  }
-  for (Operation *user : v.getUsers()) {
-    if (auto reduction = dyn_cast<npuvector::ReductionOp>(user)) {
-      collectNpuReductionPad(reduction, pads);
-      continue;
-    }
-    if (auto reduction = dyn_cast<pypto::ReductionOp>(user)) {
-      collectPyptoReductionPad(reduction, pads);
-      continue;
-    }
-    // An element-wise cast re-types the tile while keeping its
-    // allocation, so the allocation must also satisfy the 32-byte grid
-    // in the cast's result dtype: the contiguous axis carries that
-    // requirement the same way it carries the tile's own row padding
-    // and a reduction survivor's -- cross-dtype chains then agree on
-    // one extent (144 rows is 1152B in int64 and 576B in fp32, whole
-    // 32-byte rows on both grids; 140 is 1120B and 560B, the latter
-    // off the fp32 grid). The walk falls through: a cast keeps the
-    // allocation, so deeper casts and reductions still collect.
-    if (auto castBytes = castResultElemBytes(user)) {
-      auto shaped = dyn_cast<ShapedType>(v.getType());
-      if (shaped && shaped.getRank() > 0) {
-        ReductionAxisPad pad;
-        pad.axes.push_back(shaped.getRank() - 1);
-        pad.resultElemBytes = *castBytes;
-        pads.push_back(std::move(pad));
-      }
-    }
-    if (auto pad = broadcastCastAxisPad(v, user)) {
-      pads.push_back(std::move(*pad));
-    }
-    if (keepsOperandAllocation(user)) {
-      for (Value result : user->getResults()) {
-        collectReductionAxisPadsImpl(result, depth + 1, pads, visited);
-      }
-    }
-  }
-}
-
-static void collectReductionAxisPads(Value v, unsigned depth, SmallVectorImpl<ReductionAxisPad> &pads) {
-  DenseSet<Value> visited;
-  collectReductionAxisPadsImpl(v, depth, pads, visited);
-}
-
-/// Whether a user keeps the sibling-bounds walk alive: element-wise
-/// allocation keepers plus the expand family, whose result keeps the tile
-/// operand's allocation; partial reductions, whose vector and accumulator
-/// operands combine into one output tile (so those operands are siblings
-/// of each other -- a workspace accumulator read must cover the padded
-/// input tile it merges with, an fp32 [6280] accumulator against a bf16
-/// [6288] row -- and the result keeps the merged allocation; both the
-/// unconverted and the pypto spellings appear because patterns run in
-/// arbitrary order); and slices/merges, which keep the walk alive the
-/// same way: an extract_slice result windows the source's allocation, so
-/// a downstream merge it reaches still names the extent the source tile
-/// must carry (a workspace read sliced onto the elementwise max with a
-/// padded bf16 row inherits that row's bound), and an insert_slice
-/// writes one shaped operand into the other's allocation, so the two
-/// tiles must agree on one padded extent. Only the walk traverses them:
-/// `tileAllocationShape` still refuses slices because a slice result
-/// genuinely carries the smaller window, not the source's full
-/// allocation.
-static bool keepsSiblingWalkAlive(Operation *user) {
-  return keepsOperandAllocation(user) ||
-         isa<pypto::RowExpandAddOp, pypto::RowExpandSubOp, pypto::RowExpandMulOp, pypto::RowExpandDivOp,
-             pypto::ColExpandAddOp, pypto::ColExpandSubOp, pypto::ColExpandMulOp, pypto::ColExpandDivOp>(user) ||
-         isa<npuvector::ReductionOp, pypto::ReductionOp>(user) ||
-         isa<npuvector::ExtractSliceOp, npuvector::InsertSliceOp, pypto::SliceOp>(user);
-}
-
-/// Forward walk from a tile value through the allocation-keeping chain
-/// (`keepsOperandAllocation` plus the expand family, whose result keeps
-/// the tile operand's allocation), aggregating per axis the allocation
-/// of every sibling operand the chain merges with: PTOAS lays every tile
-/// in the block onto one grid, so a read whose own chain carries no
-/// reduction pad must still cover the allocation of the tiles it
-/// combines with downstream -- e.g. the [8,*] a reduction-padded
-/// sibling carries -- or the combine mismatches at compile time
-/// ([7,*] vs [8,*]). Mirrors the sibling query `buildBroadcastExtents`
-/// makes on a broadcast's direct consumers, but penetrates the chain
-/// because a read's merge happens hops downstream. `siblingBounds`
-/// stays empty until a static sibling bound appears; dynamic slots keep
-/// the sentinel and never lower a bound.
-static void collectSiblingAllocationBoundsImpl(Value v, unsigned depth, SmallVectorImpl<int64_t> &siblingBounds,
-                                               DenseSet<Value> &visited) {
-  auto shaped = dyn_cast<ShapedType>(v.getType());
-  // The same long-chain headroom `collectReductionAxisPads` needs: this
-  // cascade is what carries a reduction pad back up a fused chain past
-  // the distance a direct reduction query covers, and a walk that stops
-  // mid-chain leaves the head reads at the unpadded bound while the tail
-  // already carries the padded one.
-  if (depth > 256 || !shaped) {
-    return;
-  }
-  // Merge edges form cycles between the operands they combine (each
-  // operand's walk reaches the other), and diamonds through shared
-  // results, so a plain recursion revisits values forever. The bounds
-  // merge is a per-axis max, so one visit per value is enough.
-  if (!visited.insert(v).second) {
-    return;
-  }
-  unsigned rank = shaped.getRank();
-  for (Operation *user : v.getUsers()) {
-    if (!keepsSiblingWalkAlive(user)) {
-      continue;
-    }
-    for (Value operand : user->getOperands()) {
-      if (operand == v || !isa<ShapedType>(operand.getType())) {
-        continue;
-      }
-      auto shape = tileAllocationShape(operand, 1);
-      if (shape && shape->size() == rank) {
-        if (siblingBounds.empty()) {
-          siblingBounds.assign(rank, ShapedType::kDynamic);
-        }
-        for (unsigned axis = 0; axis < rank; ++axis) {
-          if (ShapedType::isDynamic((*shape)[axis])) {
-            continue;
-          }
-          siblingBounds[axis] =
-            ShapedType::isDynamic(siblingBounds[axis]) ? (*shape)[axis] : std::max(siblingBounds[axis], (*shape)[axis]);
-        }
-      }
-      // The backward query above only resolves the sibling's own
-      // intrinsic boundary (a still-unconverted read pads from its
-      // element size alone: fp32 104x4B already fills whole rows), but
-      // that sibling's allocation is itself the merge of *its* further
-      // siblings -- the [112] a head read carries comes from the
-      // reduction result it merges with on another edge, which a plain
-      // backward query never sees. Walk the sibling transitively so
-      // the merge chain (read --mulf-- read --mulf-- reduction result)
-      // propagates that bound all the way to the head.
-      if (cast<ShapedType>(operand.getType()).getRank() == rank) {
-        collectSiblingAllocationBoundsImpl(operand, depth + 1, siblingBounds, visited);
-      }
-    }
-    for (Value result : user->getResults()) {
-      collectSiblingAllocationBoundsImpl(result, depth + 1, siblingBounds, visited);
-    }
-  }
-}
-
-static void collectSiblingAllocationBounds(Value v, unsigned depth, SmallVectorImpl<int64_t> &siblingBounds) {
-  AllocationQueryScope query;
-  DenseSet<Value> visited;
-  collectSiblingAllocationBoundsImpl(v, depth, siblingBounds, visited);
-}
-
-/// The reads a backward allocation query is currently sibling-merging.
-/// A read's sibling walk queries its merge siblings backward, and those
-/// queries can land on reads whose own sibling walks reach back -- two
-/// reads merged at one elementwise op reach each other through both
-/// directions -- so an unguarded sibling merge recurses forever, and
-/// letting every read the walk touches start its own walk multiplies the
-/// query count per level. While any merge is in flight the queries it
-/// issues resolve their intrinsic bounds only; the walk still collects
-/// every other edge (transitively through the merge chain) it needs.
-static DenseSet<Value> &activeSiblingQueryReads() {
-  static thread_local DenseSet<Value> active;
-  return active;
-}
-
-/// Merges the sibling bounds a read's own conversion pads it with into a
-/// backward query that lands on it. `rewriteDynamicRead`/`rewriteDynamicLoad`
-/// allocate the tile at its intrinsic 32-byte-aligned bound merged with the
-/// allocation of every sibling its chain combines with downstream, so a
-/// backward query that resolves only the intrinsic boundary (a fp32 read
-/// whose 104x4B row already fills whole rows) under-reports what the final
-/// program allocates -- the padded [112] a merge consumer or a lifted
-/// broadcast reshape must spell.
-static std::optional<SmallVector<int64_t>> mergeSiblingAllocationBounds(Value v, unsigned depth,
-                                                                        std::optional<SmallVector<int64_t>> bounds) {
-  if (!bounds) {
-    return bounds;
-  }
-  DenseSet<Value> &active = activeSiblingQueryReads();
-  if (!active.empty()) {
-    return bounds;
-  }
-  active.insert(v);
-  SmallVector<int64_t> siblingBounds;
-  collectSiblingAllocationBounds(v, depth, siblingBounds);
-  active.erase(v);
-  if (siblingBounds.empty() || siblingBounds.size() != bounds->size()) {
-    return bounds;
-  }
-  for (unsigned axis = 0; axis < bounds->size(); ++axis) {
-    if (ShapedType::isDynamic(siblingBounds[axis]) || siblingBounds[axis] <= (*bounds)[axis]) {
-      continue;
-    }
-    (*bounds)[axis] = siblingBounds[axis];
-  }
-  return bounds;
-}
-
-/// The per-axis largest allocation shape across the resolvable shaped
-/// operands, or the first resolvable one when ranks disagree. Merging
-/// rather than returning the first hit matters at element-wise merge
-/// points: PTOAS runs the whole block on one grid, so the result's
-/// allocation must cover every operand tile (e.g. an already padded bf16
-/// load combined with an f32 load that pads later in conversion order).
 static std::optional<SmallVector<int64_t>> allocationShapeFromOperands(Operation *def, unsigned depth) {
   std::optional<SmallVector<int64_t>> merged;
   // A select's condition never feeds the result's data: the frontend
@@ -904,46 +434,8 @@ static std::optional<SmallVector<int64_t>> allocationShapeFromOperands(Operation
 
 /// The allocation a `pypto.load` names: the padded bounds it spells,
 /// projected back onto the tile's rank when the load is rank-reduced.
-static std::optional<SmallVector<int64_t>> loadAllocationShape(Value v, pypto::LoadOp load, unsigned depth) {
-  // A rank-reduced load spells its padded bounds in the source's
-  // coordinate system -- one entry per source dimension, every
-  // dropped dimension spanning a single element padded and valid
-  // alike (`rewritePaddedStaticRead`) -- so a query typed against
-  // the tile's own rank projects the bounds back before aligning:
-  // the mapped dimensions carry the tile's valid extents in tile
-  // order, and the dropped unit dimensions fall out. Without the
-  // projection the arity check inside `alignAllocationBounds`
-  // rejects the bounds and the query degrades to the caller's
-  // valid-extent fallback (8 instead of the padded 16 a bf16 row
-  // allocates), misspelling the reshape a broadcast lift builds.
-  ValueRange bounds = load.getPaddedShapes();
-  auto shaped = dyn_cast<ShapedType>(v.getType());
-  if (shaped && shaped.hasStaticShape() && bounds.size() > static_cast<size_t>(shaped.getRank()) &&
-      load.getValidExtents().size() == bounds.size()) {
-    SmallVector<Value> projected;
-    size_t axis = 0;
-    bool matched = true;
-    for (auto [padded, valid] : llvm::zip(bounds, load.getValidExtents())) {
-      if (axis < static_cast<size_t>(shaped.getRank())) {
-        auto extent = constIndexValue(valid);
-        if (extent && *extent == shaped.getDimSize(axis)) {
-          projected.push_back(padded);
-          ++axis;
-          continue;
-        }
-      }
-      auto unit = constIndexValue(padded);
-      if (unit && *unit == 1) {
-        continue;
-      }
-      matched = false;
-      break;
-    }
-    if (matched && axis == static_cast<size_t>(shaped.getRank())) {
-      return mergeSiblingAllocationBounds(v, depth, alignAllocationBounds(v, v.getType(), ValueRange(projected)));
-    }
-  }
-  return mergeSiblingAllocationBounds(v, depth, alignAllocationBounds(v, v.getType(), bounds));
+static AllocationShape loadAllocationShape(Value v, pypto::LoadOp load) {
+  return extentListAllocationShape(v, load.getPaddedShapes());
 }
 
 /// The allocation an `npuvector.broadcast` names, resolving a specialized
@@ -982,9 +474,6 @@ static std::optional<SmallVector<int64_t>> broadcastAllocationShape(Value v, npu
       (dimension[0] == 0 || dimension[0] == 1) && maxSizes.size() == 2) {
     if (auto srcAlloc = tileAllocationShape(broadcast.getSource(), depth + 1); srcAlloc && srcAlloc->size() == 1) {
       unsigned identity = dimension[0] == 0 ? 0 : 1;
-      unsigned elemBytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-      SmallVector<ReductionAxisPad> pads;
-      collectReductionAxisPads(v, 0, pads);
       SmallVector<int64_t> aligned;
       aligned.reserve(maxSizes.size());
       for (auto [index, bound] : llvm::enumerate(maxSizes)) {
@@ -995,12 +484,12 @@ static std::optional<SmallVector<int64_t>> broadcastAllocationShape(Value v, npu
         if (index == identity) {
           value = (*srcAlloc)[0];
         }
-        aligned.push_back(padAllocationExtent(*value, index, maxSizes.size(), elemBytes, pads));
+        aligned.push_back(*value);
       }
       return aligned;
     }
   }
-  return alignAllocationBounds(v, v.getType(), broadcast.getMaxSizes());
+  return extentListAllocationShape(v, broadcast.getMaxSizes());
 }
 
 /// The allocation an extent-spelling op (`pypto.tile_full` /
@@ -1072,28 +561,22 @@ static std::optional<SmallVector<int64_t>> blockArgumentAllocationShape(BlockArg
   return std::nullopt;
 }
 
-static std::optional<SmallVector<int64_t>> npuReadAllocationShape(Value value, npuvector::TransferReadOp read,
-                                                                  unsigned depth) {
-  auto bounds = alignAllocationBounds(value, value.getType(), read.getMaxSizes());
-  auto shaped = cast<ShapedType>(value.getType());
-  if (!bounds && shaped.hasStaticShape()) {
-    unsigned elemBytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-    SmallVector<ReductionAxisPad> pads;
-    collectReductionAxisPads(value, 0, pads);
-    SmallVector<int64_t> shape;
-    for (auto [axis, extent] : llvm::enumerate(shaped.getShape())) {
-      shape.push_back(padAllocationExtent(extent, axis, shaped.getRank(), elemBytes, pads));
-    }
-    bounds = std::move(shape);
+static AllocationShape npuReadAllocationShape(Value value, npuvector::TransferReadOp read) {
+  auto type = cast<ShapedType>(value.getType());
+  ValueRange bounds = read.getMaxSizes().empty() ? read.getDynamicSizes() : read.getMaxSizes();
+  auto indices = extentOperandIndices(type, bounds.size());
+  if (failed(indices)) {
+    return std::nullopt;
   }
-  return mergeSiblingAllocationBounds(value, depth, bounds);
+  SmallVector<int64_t> shape(type.getShape());
+  for (auto [extent, index] : llvm::zip_equal(shape, *indices)) {
+    if (index) {
+      extent = constIndexValue(bounds[*index]).value_or(ShapedType::kDynamic);
+    }
+  }
+  return shape;
 }
 
-/// The statically allocatable shape covering a tile: static dims stay and
-/// dynamic (`?`) dims resolve to the producing read/broadcast's `maxSizes`
-/// bound, padded to whole 32-byte rows the way the allocation will be.
-/// Element-wise users, casts and loop-carried accumulators keep the
-/// allocation of the read they combine.
 static AllocationShape computeTileAllocationShape(Value v, unsigned depth);
 
 static AllocationShape tileAllocationShape(Value v, unsigned depth) {
@@ -1104,14 +587,29 @@ static AllocationShape tileAllocationShape(Value v, unsigned depth) {
   }
   AllocationQueryScope query;
   auto &cache = AllocationQueryScope::cache();
-  // Depth affects the remaining search budget. Queries made inside a read's
-  // sibling merge also suppress further merges, so keep those results separate.
-  auto key = std::make_pair(v, 2 * depth + !activeSiblingQueryReads().empty());
+  auto key = std::make_pair(v, depth);
   if (auto it = cache.find(key); it != cache.end()) {
     return it->second;
   }
   auto shape = computeTileAllocationShape(v, depth);
   cache.try_emplace(key, shape);
+  return shape;
+}
+
+static AllocationShape sliceAllocationShape(npuvector::ExtractSliceOp slice, unsigned depth) {
+  auto source = tileAllocationShape(slice.getSource(), depth + 1);
+  SmallVector<int64_t> shape;
+  for (int64_t axis : slice.getKeepDims()) {
+    auto size = constIndexValue(slice.getSizes()[axis]);
+    auto offset = constIndexValue(slice.getOffsets()[axis]);
+    if (size) {
+      shape.push_back(*size);
+    } else if (source && offset && !ShapedType::isDynamic((*source)[axis])) {
+      shape.push_back((*source)[axis] - *offset);
+    } else {
+      return std::nullopt;
+    }
+  }
   return shape;
 }
 
@@ -1131,15 +629,10 @@ static AllocationShape computeTileAllocationShape(Value v, unsigned depth) {
   }
   if (isa<pypto::LocalTileOp>(def)) {
     auto type = cast<ShapedType>(v.getType());
-    SmallVector<int64_t> shape(type.getShape());
-    // A BF16 load can retain its 32-byte row alignment after casting to
-    // FP32. Reserve 64-byte rows for the local accumulator as well.
-    int64_t alignment = akg::pto::localTileAlignment(type.getElementType());
-    shape.back() = llvm::divideCeil(shape.back(), alignment) * alignment;
-    return shape;
+    return SmallVector<int64_t>(type.getShape());
   }
   if (auto read = dyn_cast<npuvector::TransferReadOp>(def)) {
-    return npuReadAllocationShape(v, read, depth);
+    return npuReadAllocationShape(v, read);
   }
   if (auto transpose = dyn_cast<npuvector::TransposeOp>(def)) {
     if (auto bounds = tileAllocationShape(transpose.getVector(), depth + 1)) {
@@ -1150,8 +643,11 @@ static AllocationShape computeTileAllocationShape(Value v, unsigned depth) {
       return shape;
     }
   }
+  if (auto slice = dyn_cast<npuvector::ExtractSliceOp>(def)) {
+    return sliceAllocationShape(slice, depth);
+  }
   if (auto load = dyn_cast<pypto::LoadOp>(def)) {
-    return loadAllocationShape(v, load, depth);
+    return loadAllocationShape(v, load);
   }
   if (auto broadcast = dyn_cast<npuvector::BroadcastOp>(def)) {
     return broadcastAllocationShape(v, broadcast, depth);
@@ -1256,23 +752,6 @@ static Value reshapeTileOp(ConversionPatternRewriter &rewriter, Location loc, Va
     pyptoExtentType(pypto::TileType::get(rewriter.getContext(), elemType, SmallVector<int64_t>{rows, cols}),
                     ValueRange()),
     mapped(rewriter, input), ValueRange(), ValueRange());
-}
-
-/// Views the physical allocation as `[rows, cols]` while carrying the
-/// smaller valid region separately. The Tile type preserves the physical
-/// element count; valid extents lower to a slice that bounds the store.
-static Value reshapeTileWithValidOp(ConversionPatternRewriter &rewriter, Location loc, Value input, int64_t rows,
-                                    int64_t cols, int64_t validRows, int64_t validCols, Type elemType) {
-  assert(pyptoDtypeName(elemType) && "caller validated the element type");
-  SmallVector<Value> extents{rewriter.create<arith::ConstantIndexOp>(loc, rows),
-                              rewriter.create<arith::ConstantIndexOp>(loc, cols)};
-  SmallVector<Value> validExtents{rewriter.create<arith::ConstantIndexOp>(loc, validRows),
-                                  rewriter.create<arith::ConstantIndexOp>(loc, validCols)};
-  return rewriter.create<pypto::ReshapeOp>(
-    loc,
-    pyptoExtentType(pypto::TileType::get(rewriter.getContext(), elemType, SmallVector<int64_t>{rows, cols}),
-                    ValueRange(extents)),
-    mapped(rewriter, input), mapped(rewriter, ValueRange(extents)), mapped(rewriter, ValueRange(validExtents)));
 }
 
 //===----------------------------------------------------------------------===//
@@ -1417,49 +896,14 @@ static std::optional<unsigned> cmpTypeCodeFor(arith::CmpFPredicate predicate) {
 
 /// Select conditions and broadcasts consume or relay the packed mask.
 static bool keepsPackedMask(OpOperand &use) {
-  // A broadcast relays the comparison mask to the select's geometry. Its
-  // own rewrite unpacks any elementwise uses at that final geometry.
   if (isa<npuvector::BroadcastOp, vector::BroadcastOp>(use.getOwner())) {
     return true;
   }
   return use.getOperandNumber() == 0 && isa<arith::SelectOp, npuvector::SelectOp, pypto::SelectOp>(use.getOwner());
 }
 
-/// Query only the consumers that will read the elementwise 0/1 tile.
-static std::optional<unsigned> unpackCastChainMinElemBytes(Value result) {
-  std::optional<unsigned> minBytes;
-  DenseSet<Value> visited;
-  for (OpOperand &use : result.getUses()) {
-    if (keepsPackedMask(use)) {
-      continue;
-    }
-    Operation *user = use.getOwner();
-    if (auto bytes = castResultElemBytes(user); bytes && (!minBytes || *bytes < *minBytes)) {
-      minBytes = bytes;
-    }
-    if (keepsOperandAllocation(user)) {
-      for (Value next : user->getResults()) {
-        collectCastChainMinElemBytesImpl(next, 0, minBytes, visited);
-      }
-    }
-  }
-  return minBytes;
-}
-
-/// Legacy vector types name logical elements, so their physical allocation
-/// remains explicit. PyPTO tile types already carry the final allocation.
-static SmallVector<int64_t> maskUnpackAllocation(Operation *replaced, Value mask) {
-  SmallVector<int64_t> allocation(cast<ShapedType>(mask.getType()).getShape());
-  if (!isa<VectorType>(mask.getType())) {
-    return allocation;
-  }
-  if (auto inferred = tileAllocationShape(mask)) {
-    allocation = std::move(*inferred);
-  }
-  if (auto minBytes = unpackCastChainMinElemBytes(replaced->getResult(0)); minBytes && !allocation.empty()) {
-    allocation.back() = alignExtentTo32B(allocation.back(), *minBytes);
-  }
-  return allocation;
+static SmallVector<int64_t> maskUnpackAllocation(Value mask) {
+  return SmallVector<int64_t>(cast<ShapedType>(mask.getType()).getShape());
 }
 
 /// A2/A3 select/expand has no 8-bit form, so unpack BOOL masks into INT32
@@ -1534,7 +978,7 @@ static Value createMaskUnpackBranch(Location loc, Type type, ArrayRef<int64_t> a
     std::transform(allocation.begin(), allocation.end(), std::back_inserter(extents),
                    [&](int64_t physical) { return rewriter.create<arith::ConstantIndexOp>(loc, physical); });
   }
-  Value full = createAlignedTileFull(loc, type, rewriter.getStringAttr(value),
+  Value full = createTileFull(loc, type, rewriter.getStringAttr(value),
                                      explicitAllocation ? ValueRange(extents) : ValueRange{}, rewriter);
   if (validExtents.empty()) {
     return full;
@@ -1565,7 +1009,7 @@ static void replaceWithPackedMask(Operation *replaced, Value mask, ConversionPat
   }
   Location loc = replaced->getLoc();
   Type unpackType = unpackedMaskType(mask.getType(), rewriter.getContext());
-  SmallVector<int64_t> allocation = maskUnpackAllocation(replaced, mask);
+  SmallVector<int64_t> allocation = maskUnpackAllocation(mask);
   // The branches re-view onto the mask's logical valid region so the select
   // carries it: a static source type names the region directly, while a
   // dynamic one carries no extents (its shape would spell the dynamic
@@ -1783,34 +1227,7 @@ class ArithConstantPattern : public OpConversionPattern<arith::ConstantOp> {
     if (!elem) {
       return rewriter.notifyMatchFailure(op, "unsupported splat value");
     }
-    // PTOAS lays every tile in the block onto one grid, so the constant
-    // must allocate the padded shape of the siblings it merges with
-    // downstream (e.g. a [3060] one against a Taylor chain over a load
-    // that pads to [3064]) or the merge mismatches at compile time.
-    // Spell the raised bound as `tile.full` extents; the result type
-    // keeps naming the tile's own shape and an unraised constant keeps
-    // the extents-free spelling.
-    SmallVector<int64_t> siblingBounds;
-    collectSiblingAllocationBounds(op.getResult(), 0, siblingBounds);
-    ValueRange extents;
-    SmallVector<Value> raised;
-    bool needsPad = siblingBounds.size() == static_cast<size_t>(shaped.getRank());
-    for (unsigned axis = 0; needsPad && axis < shaped.getRank(); ++axis) {
-      needsPad = !ShapedType::isDynamic(siblingBounds[axis]) && siblingBounds[axis] > shaped.getDimSize(axis);
-    }
-    if (needsPad) {
-      for (unsigned axis = 0; axis < shaped.getRank(); ++axis) {
-        int64_t size = shaped.getDimSize(axis);
-        if (!ShapedType::isDynamic(siblingBounds[axis])) {
-          size = std::max(size, siblingBounds[axis]);
-        }
-        raised.push_back(rewriter.create<arith::ConstantIndexOp>(op.getLoc(), size));
-      }
-      extents = ValueRange(raised);
-    }
-    rewriter.replaceOp(op, createAlignedTileFull(op.getLoc(), pyptoExtentType(type, extents),
-                                                 rewriter.getStringAttr(*elem), extents, rewriter)
-                             .getResult());
+    rewriter.replaceOpWithNewOp<pypto::TileFullOp>(op, pyptoType(type), rewriter.getStringAttr(*elem), ValueRange{});
     return success();
   }
 };
@@ -1821,9 +1238,7 @@ class ArithConstantPattern : public OpConversionPattern<arith::ConstantOp> {
 /// becomes `pl.load(src, [o...], shapes, valid_shape)`: `shapes` takes the
 /// per-dimension upper bounds (`maxSizes`) so the tile is allocated at the
 /// full extent, and `valid_shape` takes the runtime sizes so a tail tile
-/// never reads or stores past the end of the source. A statically shaped
-/// read whose row is not a whole number of 32-byte units takes the same
-/// padded/valid form, so PTOAS can allocate the tile at all.
+/// never reads or stores past the end of the source.
 static Value viewZeroDimTransferBuffer(ConversionPatternRewriter &rewriter, Location loc, BlockArgument buffer,
                                       ArrayRef<int64_t> shape) {
   OpBuilder::InsertionGuard guard(rewriter);
@@ -1866,66 +1281,10 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
     if (!shaped.hasStaticShape()) {
       return rewriter.notifyMatchFailure(op, "read result must be statically shaped");
     }
-    // PTOAS allocates tiles in whole 32-byte rows: a read whose row
-    // (last-dim extent times the element size) is not a whole number of
-    // 32-byte units cannot be allocated as-is. Such reads take the
-    // padded/valid form: the allocation bound rounds up to an aligned
-    // row while the valid extent keeps bounding the data actually moved.
-    unsigned elemBytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-    int64_t cols = shaped.getRank() == 0 ? 1 : shaped.getShape().back();
-    bool plainRead = elemBytes == 0 || cols <= 0 || (cols * static_cast<int64_t>(elemBytes)) % 32 == 0;
-    if (plainRead) {
-      // PTOAS lays every tile in the block onto one grid, so even a
-      // whole-32-byte-row read must still cover the allocation of the
-      // tiles it merges with downstream: an fp32 [6280] workspace read
-      // (6280*4 = 785 whole rows) combining with a bf16 [6288] sibling
-      // (6280*2 bytes pad up to 393 rows, kept through the cast)
-      // mismatches at compile time. A sibling bound above the read's own
-      // extent reroutes through the padded/valid form so both sides
-      // allocate one shape, while the valid extent keeps bounding the
-      // data actually moved.
-      SmallVector<int64_t> siblingBounds;
-      collectSiblingAllocationBounds(op.getVector(), 0, siblingBounds);
-      for (unsigned dim = 0; dim < shaped.getRank(); ++dim) {
-        if (dim < siblingBounds.size() && !ShapedType::isDynamic(siblingBounds[dim]) &&
-            siblingBounds[dim] > shaped.getDimSize(dim)) {
-          plainRead = false;
-          break;
-        }
-      }
-    }
-    if (plainRead) {
-      return rewritePlainRead(op, shaped, rewriter);
-    }
-    return rewritePaddedStaticRead(op, shaped, rewriter);
+    return rewriteStaticRead(op, shaped, rewriter);
   }
 
  private:
-  /// Rewrites a statically shaped, plain (unpadded) read into `pl.load`,
-  /// restoring the tile's own shape with a `pypto.reshape` when the read is
-  /// rank-reduced.
-  LogicalResult rewriteStridedColumnRead(TransferReadOp op, ShapedType shaped,
-                                         ConversionPatternRewriter &rewriter) const {
-    Location loc = op.getLoc();
-    Type elem = shaped.getElementType();
-    int64_t rows = shaped.getDimSize(0);
-    int64_t cols = alignExtentTo32B(1, elem.getIntOrFloatBitWidth() / 8);
-    auto constant = [&](int64_t value) { return rewriter.create<arith::ConstantIndexOp>(loc, value); };
-    Value one = constant(1), zero = constant(0), rowExtent = constant(rows), colExtent = constant(cols);
-    auto tileType = [&](ArrayRef<int64_t> shape) { return pypto::TileType::get(rewriter.getContext(), elem, shape); };
-    Value buffer = rewriter.create<pypto::LoadOp>(loc, tileType({1, rows, cols}), mapped(rewriter, op.getSource()),
-                                                   mapped(rewriter, op.getIndices()),
-                                                   ValueRange{one, rowExtent, colExtent},
-                                                   ValueRange{one, rowExtent, one});
-    Value matrix = reshapeTileOp(rewriter, loc, buffer, rows, cols, elem);
-    Value transposed = rewriter.create<pypto::TransposeOp>(loc, tileType({cols, rows}), matrix, 0, 1);
-    Value row = rewriter.create<pypto::SliceOp>(loc, tileType({1, rows}), transposed,
-                                               rewriter.getDenseI64ArrayAttr({1, rows}),
-                                               ValueRange{zero, zero}, DenseI64ArrayAttr{});
-    rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, tileType({rows}), row, ValueRange{}, ValueRange{});
-    return success();
-  }
-
   static bool feedsRowReduction(TransferReadOp op) {
     if constexpr (std::is_same_v<TransferReadOp, npuvector::TransferReadOp>) {
       if (op.getVector().hasOneUse()) {
@@ -1944,62 +1303,35 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
     return false;
   }
 
-  LogicalResult rewritePlainRead(TransferReadOp op, ShapedType shaped, ConversionPatternRewriter &rewriter) const {
-    // A rank-reduced read (source rank > tile rank) keeps addressing
-    // every source dimension: `pl.load` shares the source's coordinate
-    // system, and the runtime then returns a tile with the source's
-    // rank while downstream ops are typed against the tile's own
-    // (physical) rank -- restore the tile's shape with a `pypto.reshape`
-    // right after the load. Reads that drop leading source dimensions
-    // keep the 3-argument form: convert-pypto-to-emitpy reconstructs
-    // the source-coordinate shape by padding the tile's shape with
-    // leading ones. Any other projection must spell the shape out --
-    // the tile's extents at their projected source dimensions, 1 along
-    // the dropped ones -- because the leading-ones guess would misplace
-    // the extents (e.g. drop a middle dimension).
-    auto srcType = dyn_cast<ShapedType>(op.getSource().getType());
-    if (srcType && srcType.getRank() > shaped.getRank()) {
-      unsigned srcRank = srcType.getRank();
-      unsigned tileRank = shaped.getRank();
-      SmallVector<unsigned> tileToSrc = tileToSourceDims(op, tileRank, srcRank);
-      bool leadingDrop = tileToSrc.size() == tileRank;
-      for (unsigned dim = 0; dim < tileRank && leadingDrop; ++dim) {
-        leadingDrop = tileToSrc[dim] == srcRank - tileRank + dim;
-      }
-      if (srcRank == 3 && ArrayRef<unsigned>(tileToSrc) == ArrayRef<unsigned>{1} && shaped.hasStaticShape() &&
-          shaped.getElementType().isF32()) {
-        return rewriteStridedColumnRead(op, shaped, rewriter);
-      }
-      if (tileToSrc.size() == tileRank && !leadingDrop) {
-        Location loc = op.getLoc();
-        Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-        SmallVector<Value> shapeValues(srcRank, one);
-        for (unsigned tileDim = 0; tileDim < tileRank; ++tileDim) {
-          shapeValues[tileToSrc[tileDim]] =
-            rewriter.create<arith::ConstantIndexOp>(loc, shaped.getDimSize(tileDim));
-        }
-        Value load = rewriter.create<pypto::LoadOp>(
-          loc, pyptoLoadType(op.getVector().getType(), op.getSource(), ValueRange(shapeValues)),
-          mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()),
-          mapped(rewriter, ValueRange(shapeValues)), mapped(rewriter, ValueRange(shapeValues)));
-        rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, pyptoExtentType(op.getVector().getType(), ValueRange()), load,
-                                                      ValueRange(), ValueRange());
-        return success();
-      }
-      Value load = rewriter.create<pypto::LoadOp>(
-        op.getLoc(), pyptoLoadType(op.getVector().getType(), op.getSource(), ValueRange{}),
-        mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()), ValueRange{}, ValueRange{});
-      if (leadingDrop && srcRank == 2 && tileRank == 1 && feedsRowReduction(op)) {
-        rewriter.replaceOp(op, load);
-        return success();
-      }
-      rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, pyptoExtentType(op.getVector().getType(), ValueRange()), load,
-                                                    ValueRange(), ValueRange());
+  LogicalResult rewriteStaticRead(TransferReadOp op, ShapedType shaped,
+                                  ConversionPatternRewriter &rewriter) const {
+    auto sourceType = cast<ShapedType>(op.getSource().getType());
+    unsigned sourceRank = sourceType.getRank();
+    unsigned tileRank = shaped.getRank();
+    auto projection = tileToSourceDims(op, tileRank, sourceRank);
+    if (projection.size() != tileRank || !llvm::is_sorted(projection)) {
+      return rewriter.notifyMatchFailure(op, "read requires an ordered projection of source dimensions");
+    }
+    Location loc = op.getLoc();
+    auto tileType = [&](ArrayRef<int64_t> shape) {
+      return pypto::TileType::get(rewriter.getContext(), shaped.getElementType(), shape);
+    };
+    SmallVector<int64_t> loadShape(sourceRank, 1);
+    for (auto [axis, sourceAxis] : llvm::enumerate(projection)) {
+      loadShape[sourceAxis] = shaped.getDimSize(axis);
+    }
+    Value load = rewriter.create<pypto::LoadOp>(loc, tileType(loadShape), mapped(rewriter, op.getSource()),
+                                               mapped(rewriter, op.getIndices()), ValueRange{}, ValueRange{});
+    if (sourceRank == tileRank || (sourceRank == 1 && tileRank == 0) ||
+        (sourceRank == 2 && tileRank == 1 && projection.front() == 1 && feedsRowReduction(op))) {
+      rewriter.replaceOp(op, load);
       return success();
     }
-    rewriter.replaceOpWithNewOp<pypto::LoadOp>(
-      op, pyptoLoadType(op.getVector().getType(), op.getSource(), ValueRange{}), mapped(rewriter, op.getSource()),
-      mapped(rewriter, op.getIndices()), ValueRange{}, ValueRange{});
+    SmallVector<int64_t> resultShape(shaped.getShape());
+    if (resultShape.empty()) {
+      resultShape.push_back(1);
+    }
+    rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, tileType(resultShape), load, ValueRange{}, ValueRange{});
     return success();
   }
 
@@ -2038,98 +1370,6 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
     return tileToSrc;
   }
 
-  /// Statically shaped read whose row is not 32-byte aligned: emit the
-  /// padded/valid form. `paddedShapes` names the per-dimension allocation
-  /// bounds in the source's coordinate system (one entry per source
-  /// dimension): the tile's row extent rounds up to a whole 32-byte unit,
-  /// every other axis keeps its extent, and the dropped dimensions of a
-  /// rank-reduced read span a single element. `validExtents` carries the
-  /// true extents, which bound the data actually moved, so the padding
-  /// never reads past the source.
-  LogicalResult rewritePaddedStaticRead(TransferReadOp op, ShapedType shaped,
-                                        ConversionPatternRewriter &rewriter) const {
-    Location loc = op.getLoc();
-    unsigned elemBytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-    unsigned tileRank = shaped.getRank();
-    auto sourceType = dyn_cast<ShapedType>(op.getSource().getType());
-    unsigned srcRank = sourceType ? sourceType.getRank() : tileRank;
-    // Map each tile axis onto the source dimension it reads: a
-    // rank-reduced read projects each tile axis onto one source
-    // dimension through the permutation map; the dropped source
-    // dimensions stay addressed by the offsets alone. A missing map
-    // defaults to the trailing-dimensions (minor identity) projection.
-    SmallVector<unsigned> tileToSrc = tileToSourceDims(op, tileRank, srcRank);
-    if (tileToSrc.size() != tileRank) {
-      return rewriter.notifyMatchFailure(
-        op, "rank-reduced reads must project each tile axis onto a distinct source dimension");
-    }
-    SmallVector<Value> paddedValues(srcRank);
-    SmallVector<Value> validValues(srcRank);
-    if (srcRank > tileRank) {
-      Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-      paddedValues.assign(srcRank, one);
-      validValues.assign(srcRank, one);
-    }
-    if (tileRank == 0 && srcRank == 1) {
-      Value load = rewriter.create<pypto::LoadOp>(
-        loc, pyptoLoadType(op.getVector().getType(), op.getSource(), validValues),
-        mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()), ValueRange{}, ValueRange{});
-      rewriter.replaceOp(op, load);
-      return success();
-    }
-    if (tileRank == 0 && srcRank > 0) {
-      int64_t columns = alignExtentTo32B(1, elemBytes);
-      paddedValues.back() = rewriter.create<arith::ConstantIndexOp>(loc, columns);
-      Value load = rewriter.create<pypto::LoadOp>(
-        loc, pyptoLoadType(op.getVector().getType(), op.getSource(), paddedValues),
-        mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()), paddedValues, validValues);
-      auto flatType = pypto::TileType::get(rewriter.getContext(), shaped.getElementType(), {columns});
-      rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, flatType, load, ValueRange{}, ValueRange{});
-      return success();
-    }
-    SmallVector<ReductionAxisPad> pads;
-    collectReductionAxisPads(op.getVector(), 0, pads);
-    SmallVector<int64_t> siblingBounds;
-    collectSiblingAllocationBounds(op.getVector(), 0, siblingBounds);
-    for (unsigned tileDim = 0; tileDim < tileRank; ++tileDim) {
-      int64_t size = shaped.getDimSize(tileDim);
-      int64_t bound = padAllocationExtent(size, tileDim, tileRank, elemBytes, pads);
-      // The sibling grid raises the bound the same way the broadcast
-      // side's sibling query does.
-      if (tileDim < siblingBounds.size() && !ShapedType::isDynamic(siblingBounds[tileDim])) {
-        bound = std::max(bound, siblingBounds[tileDim]);
-      }
-      paddedValues[tileToSrc[tileDim]] = rewriter.create<arith::ConstantIndexOp>(loc, bound);
-      validValues[tileToSrc[tileDim]] = rewriter.create<arith::ConstantIndexOp>(loc, size);
-    }
-    // Rank reduction: the load shares the source's coordinate system, so
-    // the runtime hands back a tile of the source's rank while downstream
-    // ops are typed against the tile's own rank -- restore it with a
-    // reshape right after the load, as the other read paths do. The
-    // reshape's extents are the tile's allocation bounds (the values at
-    // the tile dims' source positions; the element counts match: every
-    // dropped source dimension spans a single element).
-    if (srcRank > tileRank) {
-      SmallVector<Value> tileExtents;
-      for (unsigned tileDim = 0; tileDim < tileRank; ++tileDim) {
-        tileExtents.push_back(paddedValues[tileToSrc[tileDim]]);
-      }
-      Value load = rewriter.create<pypto::LoadOp>(
-        op.getLoc(), pyptoLoadType(op.getVector().getType(), op.getSource(), ValueRange(paddedValues)),
-        mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()), mapped(rewriter, ValueRange(paddedValues)),
-        mapped(rewriter, ValueRange(validValues)));
-      rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op,
-                                                    pyptoExtentType(op.getVector().getType(), ValueRange(tileExtents)),
-                                                    load, mapped(rewriter, ValueRange(tileExtents)), ValueRange());
-      return success();
-    }
-    rewriter.replaceOpWithNewOp<pypto::LoadOp>(
-      op, pyptoLoadType(op.getVector().getType(), op.getSource(), ValueRange(paddedValues)),
-      mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()), mapped(rewriter, ValueRange(paddedValues)),
-      mapped(rewriter, ValueRange(validValues)));
-    return success();
-  }
-
   /// Dynamic-extent read. `dynamicSizes` names the per-dimension extent of
   /// the result tile in one of two arities: one value per dimension (the
   /// vectorizer emits constants for statically sized axes too) or, when
@@ -2143,11 +1383,9 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
   LogicalResult rewriteDynamicRead(npuvector::TransferReadOp op, ShapedType shaped,
                                    ConversionPatternRewriter &rewriter) const {
     unsigned tileRank = shaped.getRank();
-    unsigned numDynamic = llvm::count(shaped.getShape(), ShapedType::kDynamic);
     ValueRange dynamicSizes = op.getDynamicSizes();
-    bool perDim = dynamicSizes.size() == tileRank;
-    bool perQuestion = dynamicSizes.size() == numDynamic;
-    if (!perDim && !perQuestion) {
+    auto indices = extentOperandIndices(shaped, dynamicSizes.size());
+    if (failed(indices)) {
       return rewriter.notifyMatchFailure(op,
                                          "dynamic sizes must match either the tile's rank or the number "
                                          "of dynamic extents");
@@ -2168,39 +1406,13 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
     }
     Location loc = op.getLoc();
     ValueRange maxSizes = op.getMaxSizes();
-    unsigned elemBytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-    SmallVector<ReductionAxisPad> pads;
-    collectReductionAxisPads(op.getVector(), 0, pads);
-    SmallVector<int64_t> siblingBounds;
-    collectSiblingAllocationBounds(op.getVector(), 0, siblingBounds);
     // Per dimension: the tile's allocated extent, and the valid extent.
     SmallVector<Value> shapeValues;
     SmallVector<Value> validValues;
-    unsigned dynIdx = 0;
-    for (unsigned dim = 0; dim < tileRank; ++dim) {
-      int64_t size = shaped.getDimSize(dim);
-      if (perDim || size == ShapedType::kDynamic) {
-        Value extent = dynamicSizes[perDim ? dim : dynIdx];
-        if (size == ShapedType::kDynamic) {
-          ++dynIdx;
-        }
-        unsigned allocIdx = perDim ? dim : dynIdx - 1;
-        Value alloc = allocIdx < maxSizes.size() ? maxSizes[allocIdx] : extent;
-        alloc = padDynamicAllocation(alloc, dim, tileRank, elemBytes, pads, siblingBounds, rewriter, loc);
-        shapeValues.push_back(alloc);
-        validValues.push_back(extent);
-        continue;
-      }
-      // A static axis surviving a downstream reduction pads too: the
-      // allocation must cover the reduction's result rows, while the
-      // valid extent keeps bounding the data actually moved.
-      int64_t padded = padAllocationExtent(size, dim, tileRank, elemBytes, pads);
-      if (dim < siblingBounds.size() && !ShapedType::isDynamic(siblingBounds[dim])) {
-        padded = std::max(padded, siblingBounds[dim]);
-      }
-      Value extent = rewriter.create<arith::ConstantIndexOp>(loc, padded);
-      Value valid = rewriter.create<arith::ConstantIndexOp>(loc, size);
-      shapeValues.push_back(extent);
+    for (auto [size, index] : llvm::zip_equal(shaped.getShape(), *indices)) {
+      Value valid = index ? dynamicSizes[*index] : rewriter.create<arith::ConstantIndexOp>(loc, size).getResult();
+      Value bound = index && *index < maxSizes.size() ? maxSizes[*index] : valid;
+      shapeValues.push_back(bound);
       validValues.push_back(valid);
     }
     // Rank reduction: dropped source dimensions span a single element;
@@ -2215,34 +1427,6 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
       mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()), mapped(rewriter, ValueRange(shapeValues)),
       mapped(rewriter, ValueRange(validValues)));
     return success();
-  }
-
-  /// Pads a dynamic read axis's allocation bound to whole 32-byte rows and
-  /// to the sibling grid, returning the padded value (a new constant only
-  /// when padding actually changes the bound). PTOAS allocates whole
-  /// 32-byte rows on the contiguous (last) dimension and on the axes
-  /// surviving a downstream partial reduction (padded by that reduction's
-  /// result dtype, so the cross-dtype tiles a reduction combines agree on
-  /// one extent); the valid extent still bounds the data actually moved.
-  /// Other leading dimensions carry no row-padding requirement, so a
-  /// cross-dtype tile with equal extents stays shape-compatible with the
-  /// tiles it combines with. The sibling grid raises the padded bound the
-  /// same way the broadcast side's sibling query does, so tiles merging
-  /// downstream share one allocation shape.
-  Value padDynamicAllocation(Value alloc, unsigned dim, unsigned tileRank, unsigned elemBytes,
-                             const SmallVector<ReductionAxisPad> &pads,
-                             const SmallVector<int64_t> &siblingBounds, ConversionPatternRewriter &rewriter,
-                             Location loc) const {
-    if (auto bound = constIndexValue(alloc)) {
-      int64_t padded = padAllocationExtent(*bound, dim, tileRank, elemBytes, pads);
-      if (dim < siblingBounds.size() && !ShapedType::isDynamic(siblingBounds[dim])) {
-        padded = std::max(padded, siblingBounds[dim]);
-      }
-      if (padded != *bound) {
-        return rewriter.create<arith::ConstantIndexOp>(loc, padded);
-      }
-    }
-    return alloc;
   }
 
   /// Emits the load for a rank-reduced dynamic read, restoring the tile's
@@ -2282,14 +1466,7 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
   }
 };
 
-/// Rewrites `transfer_write` into `pl.store(v, [o...], dest)`; offsets may
-/// be loop-dependent. Device backends impose two extra rules:
-/// - tile stores need a 2D tile and a matching-rank tensor, so rank-1
-///   values are stored through a `[1, N]` reshape when the row is a whole
-///   number of 32-byte units, and element-wise through `pl.write`
-///   otherwise;
-/// - a single-element scalar broadcast may use `pl.write`; larger
-///   broadcasts must materialize and store the entire tile.
+/// Stores tiles in the destination's coordinate system with explicit offsets.
 template <typename TransferWriteOp>
 class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
  public:
@@ -2305,6 +1482,18 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
     Value vector = op.getVector();
     auto destType = dyn_cast<ShapedType>(op.getSource().getType());
     auto valueType = dyn_cast<ShapedType>(vector.getType());
+
+    std::optional<AffineMap> perm = op.getPermutationMap();
+    if (perm && !isValidWriteMap(*perm, destType, valueType)) {
+      return rewriter.notifyMatchFailure(op, "expected a projected write permutation");
+    }
+    if (needsProjectedStore(perm, destType, valueType)) {
+      if (failed(storeProjected(rewriter, loc, op, destType, valueType, perm))) {
+        return failure();
+      }
+      finishRewrite(rewriter, op);
+      return success();
+    }
 
     auto buffer = dyn_cast<BlockArgument>(op.getSource());
     if (buffer && isa<MemRefType>(buffer.getType()) && destType.getRank() == 0 && valueType &&
@@ -2328,24 +1517,6 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
       return success();
     }
 
-    // A rank-reduced write (destination rank > tile rank) stores through
-    // a padded [1, ..., 1, N] view: the load-side lowering reshaped the
-    // tile back to its physical rank right after the read, and the store
-    // must re-enter the destination's coordinate system. The padded tile
-    // rides through FlattenTileNdTo2D like any other ND tile, whose 2D
-    // flattening is what `pl.store` requires -- a bare rank-1 tile is
-    // never flattened and fails PTO's 2D valid-shape check. The tile's N
-    // lands on the destination dim the permutation map projects, so
-    // transposed stores place it on a leading dim. Higher-rank tiles are
-    // already 2D-collapsible and keep the default store.
-    if (valueType && destType && valueType.getRank() == 1 && destType.getRank() > 2) {
-      if (failed(storeRankReducedPadded(rewriter, loc, op, vector, destType, valueType))) {
-        return failure();
-      }
-      finishRewrite(rewriter, op);
-      return success();
-    }
-
     rewriter.create<pypto::StoreOp>(loc, mapped(rewriter, op.getVector()), mapped(rewriter, op.getSource()),
                                     mapped(rewriter, op.getIndices()));
     finishRewrite(rewriter, op);
@@ -2353,6 +1524,16 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
   }
 
  private:
+  static bool isValidWriteMap(AffineMap perm, ShapedType dest, ShapedType value) {
+    return perm.isProjectedPermutation() && dest && value &&
+           perm.getNumDims() == dest.getRank() && perm.getNumResults() == value.getRank();
+  }
+
+  static bool needsProjectedStore(std::optional<AffineMap> perm, ShapedType dest, ShapedType value) {
+    return (perm && !perm->isMinorIdentity()) ||
+           (value && dest && value.getRank() == 1 && dest.getRank() > 2);
+  }
+
   static void storeZeroDim(ConversionPatternRewriter &rewriter, Location loc, BlockArgument buffer,
                            Value vector) {
     Value input = mapped(rewriter, vector);
@@ -2363,33 +1544,12 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
       int64_t extent = tile.getShape().front();
       input = elementType.isInteger(64)
                 ? reshapeTileOp(rewriter, loc, vector, extent, 1, elementType)
-                : reshapeTileWithValidOp(rewriter, loc, vector, 1, extent, 1, 1, elementType);
+                : reshapeTileOp(rewriter, loc, vector, 1, extent, elementType);
     }
     SmallVector<int64_t> shape(cast<pypto::TileType>(input.getType()).getRank(), 1);
     Value dest = viewZeroDimTransferBuffer(rewriter, loc, buffer, shape);
     Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
     rewriter.create<pypto::StoreOp>(loc, input, dest, SmallVector<Value>(shape.size(), zero));
-  }
-
-  /// Reads one scalar element out of a tile: `pl.read(tile, [k])`.
-  static Value scalarRead(ConversionPatternRewriter &rewriter, Location loc, Value tile, Type elemType, int64_t index) {
-    Value coord = rewriter.create<arith::ConstantIndexOp>(loc, index);
-    return rewriter
-      .create<pypto::ReadOp>(loc, pyptoType(elemType), mapped(rewriter, tile), mapped(rewriter, ValueRange(coord)))
-      .getResult();
-  }
-
-  /// Writes one scalar into `dest` at `indices` with `pl.write`.
-  static void writeScalar(ConversionPatternRewriter &rewriter, Location loc, Value dest, ValueRange indices,
-                          Value scalar) {
-    SmallVector<Value> offsets(indices.begin(), indices.end());
-    if (auto shaped = dyn_cast<ShapedType>(dest.getType())) {
-      while (offsets.size() < static_cast<size_t>(shaped.getRank())) {
-        offsets.insert(offsets.begin(), rewriter.create<arith::ConstantIndexOp>(loc, 0));
-      }
-    }
-    rewriter.create<pypto::WriteOp>(loc, mapped(rewriter, dest), mapped(rewriter, scalar),
-                                    mapped(rewriter, ValueRange(offsets)));
   }
 
 
@@ -2399,48 +1559,16 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
   /// 32-byte rows in the tile's own dtype, any reduction-surviving pad
   /// the chain carries, and the sibling grid its merges share -- so the
   /// bound reported here is the bound that rewrite allocates.
-  static std::optional<int64_t> readAllocationBound(npuvector::TransferReadOp read, Value v) {
-    ValueRange maxSizes = read.getMaxSizes();
-    if (maxSizes.empty()) {
-      return std::nullopt;
-    }
-    auto bound = constIndexValue(maxSizes[0]);
-    if (!bound) {
-      return std::nullopt;
-    }
-    if (auto shaped = dyn_cast<ShapedType>(v.getType())) {
-      unsigned elemBytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-      SmallVector<ReductionAxisPad> pads;
-      collectReductionAxisPads(read.getVector(), 0, pads);
-      SmallVector<int64_t> siblingBounds;
-      collectSiblingAllocationBounds(read.getVector(), 0, siblingBounds);
-      int64_t padded = padAllocationExtent(*bound, 0, shaped.getRank(), elemBytes, pads);
-      if (!siblingBounds.empty() && !ShapedType::isDynamic(siblingBounds[0])) {
-        padded = std::max(padded, siblingBounds[0]);
-      }
-      return padded;
-    }
-    return bound;
+  static std::optional<int64_t> readAllocationBound(npuvector::TransferReadOp read) {
+    ValueRange bounds = read.getMaxSizes();
+    return bounds.empty() ? std::nullopt : constIndexValue(bounds.front());
   }
 
   /// The allocation bound carried by a rewritten dynamic read: the
   /// `pypto.load`'s padded-shape operand of the dynamic dimension.
-  static std::optional<int64_t> loadAllocationBound(pypto::LoadOp load, Value v) {
-    if (load.getPaddedShapes().empty()) {
-      return std::nullopt;
-    }
-    std::optional<int64_t> bound = constIndexValue(load.getPaddedShapes()[0]);
-    if (!bound) {
-      return std::nullopt;
-    }
-    // The padded extent already carries the padded allocation when the
-    // read was rewritten first; padding again is a no-op then, and
-    // repairs an unpadded bound otherwise.
-    if (auto shaped = dyn_cast<ShapedType>(v.getType())) {
-      unsigned elemBytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-      return alignExtentTo32B(*bound, elemBytes);
-    }
-    return bound;
+  static std::optional<int64_t> loadAllocationBound(pypto::LoadOp load) {
+    ValueRange bounds = load.getPaddedShapes();
+    return bounds.empty() ? std::nullopt : constIndexValue(bounds.front());
   }
 
   /// Whether `op` is a converted element-wise tile op that keeps the
@@ -2454,20 +1582,9 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
   /// The allocation bound a broadcast names for its own result: its first
   /// `maxSizes` entry, padded to whole 32-byte rows the way the allocation
   /// will be.
-  static std::optional<int64_t> broadcastAllocationBound(npuvector::BroadcastOp broadcast, Value v) {
-    ValueRange maxSizes = broadcast.getMaxSizes();
-    if (maxSizes.empty()) {
-      return std::nullopt;
-    }
-    auto bound = constIndexValue(maxSizes[0]);
-    if (!bound) {
-      return std::nullopt;
-    }
-    if (auto shaped = dyn_cast<ShapedType>(v.getType())) {
-      unsigned elemBytes = shaped.getElementType().getIntOrFloatBitWidth() / 8;
-      return alignExtentTo32B(*bound, elemBytes);
-    }
-    return bound;
+  static std::optional<int64_t> broadcastAllocationBound(npuvector::BroadcastOp broadcast) {
+    ValueRange bounds = broadcast.getMaxSizes();
+    return bounds.empty() ? std::nullopt : constIndexValue(bounds.front());
   }
 
   /// The unconverted partial reduction: patterns run in arbitrary order, so
@@ -2588,13 +1705,13 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
       return std::nullopt;
     }
     if (auto read = dyn_cast<npuvector::TransferReadOp>(def)) {
-      return readAllocationBound(read, v);
+      return readAllocationBound(read);
     }
     if (auto load = dyn_cast<pypto::LoadOp>(def)) {
-      return loadAllocationBound(load, v);
+      return loadAllocationBound(load);
     }
     if (auto broadcast = dyn_cast<npuvector::BroadcastOp>(def)) {
-      return broadcastAllocationBound(broadcast, v);
+      return broadcastAllocationBound(broadcast);
     }
     if (auto reduction = dyn_cast<npuvector::ReductionOp>(def)) {
       return npuvectorReductionExtent(reduction, v, depth);
@@ -2606,29 +1723,6 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
       return operandTileExtent(def, depth);
     }
     return std::nullopt;
-  }
-
-  /// Stores a rank-1 value through a `[1, N]` reshape: tile stores need a
-  /// 2D tile. The destination is either rank-1 (a row offset of 0 is
-  /// prepended) or rank-2 (the tile's own row offset is used directly).
-  /// A dynamic extent resolves to the tile's allocated bound; the tile's
-  /// valid shape still limits what is written, so tail iterations stay in
-  /// bounds. Statically-sized sub-32-byte rows cannot hold a tile and fall
-  /// back to element-wise `pl.write`s, which require a rank-1 destination
-  /// and a constant base offset.
-  static std::pair<int64_t, bool> rankOneStoreAllocation(Value vector, pypto::TileType convertedTile,
-                                                          int64_t n, int64_t validN) {
-    if (convertedTile && convertedTile.getRank() == 1 &&
-        llvm::none_of(convertedTile.getShape(), ShapedType::isDynamic)) {
-      // The converted value carries the actual allocation. Keep the
-      // source's valid count, or inherit its runtime valid region.
-      int64_t allocated = convertedTile.getShape()[0];
-      return {allocated, validN != ShapedType::kDynamic && allocated > validN};
-    } else if (auto allocation = tileAllocationShape(vector);
-        allocation && allocation->size() == 1 && !ShapedType::isDynamic((*allocation)[0]) && (*allocation)[0] > n) {
-      return {(*allocation)[0], true};
-    }
-    return {n, false};
   }
 
   static Value rankOneStoreView(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
@@ -2657,14 +1751,6 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
                   .getResult();
   }
 
-  // The singleton GM view is DN. Use a column tile for the 64-bit store.
-  static bool isSingletonColumnStore(Type elemType, int64_t validN, ShapedType destType,
-                                     pypto::TileType convertedTile) {
-    return elemType.isInteger(64) && validN == 1 && destType.getRank() == 1 &&
-           destType.getDimSize(0) == 1 && convertedTile &&
-           convertedTile.getShape() == ArrayRef<int64_t>({1});
-  }
-
   static LogicalResult storeRankOneViaReshape(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
                                               Value vector, ShapedType destType, ShapedType valueType) {
     Type elemType = valueType.getElementType();
@@ -2672,7 +1758,6 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
     // allocated by the producing read, whose maxSizes bound it.
     std::optional<int64_t> dynamicExtent;
     int64_t n = valueType.hasStaticShape() ? valueType.getNumElements() : ShapedType::kDynamic;
-    int64_t validN = n;
     if (n == ShapedType::kDynamic) {
       dynamicExtent = dynamicTileExtent(vector);
       if (!dynamicExtent) {
@@ -2680,28 +1765,10 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
       }
       n = *dynamicExtent;
     }
-    // A static shape spells the valid element count too: a
-    // 32-byte-aligned read allocates wider than it validates (2704
-    // valid bf16 elements in a padded 2720-row). Lift n to the tile's
-    // allocated bound and keep the valid count: the reshape below
-    // conserves allocated elements, while the store must write only the
-    // valid region, which the valid-extent reshape spells out.
-    auto convertedTile = dyn_cast<pypto::TileType>(mapped(rewriter, vector).getType());
-    auto [allocated, lifted] = rankOneStoreAllocation(vector, convertedTile, n, validN);
-    n = allocated;
-    unsigned elemBytes = elemType.getIntOrFloatBitWidth() / 8;
+    Value input = mapped(rewriter, vector);
+    auto convertedTile = dyn_cast<pypto::TileType>(input.getType());
     bool alreadyRow = valueType.getRank() == 0 && convertedTile && convertedTile.getRank() == 2;
-    bool singletonColumn = isSingletonColumnStore(elemType, validN, destType, convertedTile);
-    if (!singletonColumn && valueType.getRank() != 0 && !alreadyRow && !dynamicExtent && n * elemBytes % 32 != 0) {
-      // Sub-32B rows cannot hold a tile at all: fall back to
-      // element-wise scalar writes.
-      return storeRankOneElementWise(rewriter, loc, op, vector, destType, elemType, validN);
-    }
-    bool needsValidExtents = lifted || valueType.getRank() == 0;
-    Value reshaped = singletonColumn   ? reshapeTileOp(rewriter, loc, vector, 1, 1, elemType)
-                     : alreadyRow          ? mapped(rewriter, vector)
-                     : needsValidExtents ? reshapeTileWithValidOp(rewriter, loc, vector, 1, n, 1, validN, elemType)
-                                         : reshapeTileOp(rewriter, loc, vector, 1, n, elemType);
+    Value reshaped = alreadyRow ? input : reshapeTileOp(rewriter, loc, vector, 1, n, elemType);
     SmallVector<Value> offsetItems;
     Value storeDest = op.getSource();
     if (destType.getRank() == 1) {
@@ -2721,167 +1788,83 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
     return success();
   }
 
-  /// Stores a statically-sized sub-32-byte rank-1 row element-wise through
-  /// `pl.write`s: the rank-1 value spans the destination's trailing axis,
-  /// so the leading offsets pass through and only the last one advances per
-  /// element. `pl.write` accepts dynamic offsets, so the base need not be
-  /// constant.
-  static LogicalResult storeRankOneElementWise(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
-                                               Value vector, ShapedType destType, Type elemType, int64_t validN) {
-    if (std::optional<AffineMap> perm = op.getPermutationMap(); perm && !perm->isMinorIdentity()) {
-      return rewriter.notifyMatchFailure(op, "sub-32B element-wise fallback needs a minor-identity permutation");
+  static Value projectedStoreDynamicRows(ConversionPatternRewriter &rewriter, Value source, unsigned srcAxis) {
+    if (auto transpose = source.getDefiningOp<npuvector::TransposeOp>()) {
+      srcAxis = transpose.getPermutation()[srcAxis];
+      source = transpose.getVector();
     }
-    ValueRange indices = op.getIndices();
-    SmallVector<Value> leading = llvm::to_vector(indices.drop_back());
-    Value base = indices.back();
-    Value scalarDest = op.getSource();
-    if (destType.getRank() == 1) {
-      Type viewType;
-      if (auto memrefType = dyn_cast<MemRefType>(destType)) {
-        viewType = MemRefType::get({1, memrefType.getNumElements()}, memrefType.getElementType());
-      } else {
-        auto tensorType = cast<RankedTensorType>(destType);
-        viewType = RankedTensorType::get({1, tensorType.getNumElements()}, tensorType.getElementType());
+    if (auto read = source.getDefiningOp<npuvector::TransferReadOp>()) {
+      auto indices = extentOperandIndices(cast<ShapedType>(source.getType()), read.getDynamicSizes().size());
+      if (succeeded(indices) && (*indices)[srcAxis]) {
+        return mapped(rewriter, read.getDynamicSizes()[*(*indices)[srcAxis]]);
       }
+    }
+    return {};
+  }
+
+  static LogicalResult storeProjected(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
+                                      ShapedType destType, ShapedType valueType, std::optional<AffineMap> perm) {
+    Value input = mapped(rewriter, op.getVector());
+    auto tile = dyn_cast<pypto::TileType>(input.getType());
+    SmallVector<int64_t> shape = llvm::to_vector(tile ? tile.getShape() : valueType.getShape());
+    if (shape.size() != static_cast<size_t>(valueType.getRank())) {
+      return rewriter.notifyMatchFailure(op, "projected store requires the original tile rank");
+    }
+    if (shape.size() == 1 && ShapedType::isDynamic(shape[0])) {
+      if (auto extent = dynamicTileExtent(op.getVector())) shape[0] = *extent;
+    }
+    if (llvm::any_of(shape, ShapedType::isDynamic)) {
+      return rewriter.notifyMatchFailure(op, "projected store needs the physical tile extents");
+    }
+    SmallVector<unsigned> axes(shape.size());
+    std::iota(axes.begin(), axes.end(), destType.getRank() - shape.size());
+    if (perm) {
+      for (auto [axis, expr] : llvm::zip(axes, perm->getResults())) {
+        axis = cast<AffineDimExpr>(expr).getPosition();
+      }
+    }
+    Type elem = valueType.getElementType();
+    // Put tile axes in destination order before inserting singleton axes.
+    for (unsigned i = 0; i < axes.size(); ++i) {
+      unsigned j = std::min_element(axes.begin() + i, axes.end()) - axes.begin();
+      if (i == j) continue;
+      std::swap(axes[i], axes[j]);
+      std::swap(shape[i], shape[j]);
+      input = rewriter.create<pypto::TransposeOp>(loc, pypto::TileType::get(elem, shape), input, i, j);
+    }
+    if (axes.size() == 2 && axes.back() == destType.getRank() - 1 && axes.front() + 1 != axes.back()) {
+      // The rows are separated by intervening destination axes. Emit one
+      // contiguous row at a time so the backend cannot flatten away that stride.
+      Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+      Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+      Value rows;
+      unsigned srcAxis = cast<AffineDimExpr>(perm->getResult(0)).getPosition() == axes.front() ? 0 : 1;
+      Value source = op.getVector();
+      if (valueType.isDynamicDim(srcAxis)) {
+        rows = projectedStoreDynamicRows(rewriter, source, srcAxis);
+        if (!rows) return rewriter.notifyMatchFailure(op, "cannot resolve projected store row count");
+      } else {
+        rows = rewriter.create<arith::ConstantIndexOp>(loc, shape.front());
+      }
+      auto loop = rewriter.create<pypto::RangeOp>(loc, zero, rows, one);
       OpBuilder::InsertionGuard guard(rewriter);
-      if (Operation *destDef = op.getSource().getDefiningOp()) {
-        rewriter.setInsertionPointAfter(destDef);
-      } else if (auto funcOp = op->template getParentOfType<func::FuncOp>()) {
-        rewriter.setInsertionPointToStart(&funcOp.getBody().front());
-      }
-      scalarDest = rewriter
-                     .create<pypto::ReshapeOp>(loc, pyptoExtentType(viewType, ValueRange()),
-                                               mapped(rewriter, op.getSource()), ValueRange(), ValueRange())
-                     .getResult();
+      Block *body = rewriter.createBlock(&loop.getBody(), {}, {rewriter.getIndexType()}, {loc});
+      Value iv = body->getArgument(0);
+      SmallVector<int64_t> rowShape{1, shape.back()};
+      Value row = rewriter.create<pypto::SliceOp>(loc, pypto::TileType::get(elem, rowShape), input,
+          rewriter.getDenseI64ArrayAttr(rowShape), ValueRange{iv, zero}, DenseI64ArrayAttr{});
+      auto offsets = mapped(rewriter, op.getIndices());
+      offsets[axes.front()] = rewriter.create<arith::AddIOp>(loc, offsets[axes.front()], iv);
+      rewriter.create<pypto::StoreOp>(loc, row, mapped(rewriter, op.getSource()), offsets);
+      return success();
     }
-    for (int64_t k = 0; k < validN; ++k) {
-      Value elem = scalarRead(rewriter, loc, vector, elemType, k);
-      Value offset;
-      if (std::optional<int64_t> baseConst = constIndexValue(base)) {
-        offset = rewriter.create<arith::ConstantIndexOp>(loc, *baseConst + k);
-      } else if (k == 0) {
-        offset = base;
-      } else {
-        offset = rewriter.create<arith::AddIOp>(loc, base, rewriter.create<arith::ConstantIndexOp>(loc, k));
-      }
-      SmallVector<Value> elemIndices = leading;
-      if (destType.getRank() == 1) {
-        elemIndices.insert(elemIndices.begin(), rewriter.create<arith::ConstantIndexOp>(loc, 0));
-      }
-      elemIndices.push_back(offset);
-      writeScalar(rewriter, loc, scalarDest, elemIndices, elem);
+    if (axes.size() < static_cast<size_t>(destType.getRank())) {
+      SmallVector<int64_t> window(destType.getRank(), 1);
+      for (auto [axis, extent] : llvm::zip(axes, shape)) window[axis] = extent;
+      input = rewriter.create<pypto::ReshapeOp>(loc, pypto::TileType::get(elem, window), input,
+                                                 ValueRange{}, ValueRange{});
     }
-    return success();
-  }
-
-  /// Lift the logical store shape to the allocation carried by its source.
-  static bool refineRankReducedStoreAllocation(Value vector, ShapedType valueType, SmallVector<int64_t> &shape,
-                                               ArrayRef<int64_t> valid, ConversionPatternRewriter &rewriter) {
-    auto convertedTile = dyn_cast<pypto::TileType>(mapped(rewriter, vector).getType());
-    if (convertedTile && convertedTile.getRank() == static_cast<int64_t>(shape.size()) &&
-        llvm::none_of(convertedTile.getShape(), ShapedType::isDynamic)) {
-      shape.assign(convertedTile.getShape().begin(), convertedTile.getShape().end());
-      return valueType.hasStaticShape() && !llvm::equal(shape, valid);
-    }
-    bool lifted = false;
-    if (auto allocation = tileAllocationShape(vector); allocation && allocation->size() == shape.size()) {
-      for (auto [dim, alloc] : llvm::zip(shape, *allocation)) {
-        if (!ShapedType::isDynamic(alloc) && alloc > dim) {
-          dim = alloc;
-          lifted = true;
-        }
-      }
-    }
-    return lifted;
-  }
-
-  /// Stores a rank-reduced value (destination rank > tile rank) through a
-  /// `[1, ..., 1, N...]` padded reshape -- the mirror image of the reshape
-  /// the load-side lowering inserts after a rank-reduced read. `pl.store`
-  /// offsets and shapes share the destination's coordinate system, and
-  /// PTO's tile flattening only covers ND tiles: a bare rank-1 tile fails
-  /// the 2D valid-shape check, so the value is padded back to the
-  /// destination's rank with singleton dims on the axes it does not span.
-  /// A dynamic extent resolves to the tile's allocated bound.
-  static LogicalResult storeRankReducedPadded(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
-                                              Value vector, ShapedType destType, ShapedType valueType) {
-    Type elemType = valueType.getElementType();
-    if (!pyptoDtypeName(elemType)) {
-      return rewriter.notifyMatchFailure(op, "rank-reduced store element type has no PyPTO dtype");
-    }
-    SmallVector<int64_t> shape = llvm::to_vector(valueType.getShape());
-    if (llvm::any_of(shape, [](int64_t dim) { return ShapedType::isDynamic(dim); })) {
-      if (shape.size() != 1) {
-        return rewriter.notifyMatchFailure(op, "multi-dim dynamic rank-reduced store is not supported");
-      }
-      std::optional<int64_t> dynamicExtent = dynamicTileExtent(vector);
-      if (!dynamicExtent) {
-        return rewriter.notifyMatchFailure(op, "dynamic rank-reduced store needs the tile's allocated extent");
-      }
-      shape[0] = *dynamicExtent;
-    }
-    // The value's shape spells its valid extent: a 32-byte-aligned read
-    // allocates wider than it validates (a valid-2 bf16 read out of a
-    // padded-16 row), so the store's reshape must name the allocated
-    // bound on every dim while the store itself writes only the valid
-    // region. Lift each dim to the tile's allocated bound and keep the
-    // valid shape for the store's valid extents.
-    SmallVector<int64_t> valid = shape;
-    bool lifted = refineRankReducedStoreAllocation(vector, valueType, shape, valid, rewriter);
-    // Each tile dim spans the destination dim its permutation-map result
-    // projects onto; every other destination dim is padded with a 1. A
-    // minor-identity map keeps the tile dims trailing, while a leading
-    // projection (a transposed store) places them on the named dim. The
-    // store offsets already address the destination, so they pass through
-    // unchanged and only the padded shape tracks the projection.
-    SmallVector<int64_t> padded(destType.getRank(), 1);
-    SmallVector<int64_t> validRanked(destType.getRank(), 1);
-    if (std::optional<AffineMap> perm = op.getPermutationMap()) {
-      if (perm->getNumResults() != shape.size() || !perm->isProjectedPermutation()) {
-        return rewriter.notifyMatchFailure(op, "rank-reduced padded store needs a projected permutation map");
-      }
-      for (auto [result, dim] : llvm::zip(perm->getResults(), shape)) {
-        padded[cast<AffineDimExpr>(result).getPosition()] = dim;
-      }
-      for (auto [result, dim] : llvm::zip(perm->getResults(), valid)) {
-        validRanked[cast<AffineDimExpr>(result).getPosition()] = dim;
-      }
-    } else {
-      llvm::copy(shape, padded.end() - shape.size());
-      llvm::copy(valid, validRanked.end() - valid.size());
-    }
-    Value reshaped;
-    if (!lifted) {
-      Type paddedType = pypto::TileType::get(rewriter.getContext(), elemType, padded);
-      reshaped = rewriter.create<pypto::ReshapeOp>(loc, pyptoExtentType(paddedType, ValueRange()),
-                                                   mapped(rewriter, vector), ValueRange(), ValueRange());
-    } else {
-      // A static lifted result type would trip the IR verifier's
-      // element-count check, which compares against the source's valid
-      // count; the dynamic type plus extents/valid-extents lowers to
-      // reshape+slice, naming the allocation while narrowing the store
-      // back down to the valid region. The pypto frontend cannot slice
-      // an Nd tile (FlattenTileNdTo2D), so above rank 2 only the extents
-      // are named: the identity reshape keeps the source view and the
-      // frontend's valid-shape deduction propagates the valid region
-      // through the unit axes.
-      SmallVector<int64_t> dynPadded(padded.size(), ShapedType::kDynamic);
-      Type paddedType = pypto::TileType::get(rewriter.getContext(), elemType, dynPadded);
-      SmallVector<Value> extents;
-      SmallVector<Value> validExtents;
-      extents.reserve(padded.size());
-      validExtents.reserve(padded.size());
-      for (auto [dim, validDim] : llvm::zip(padded, validRanked)) {
-        extents.push_back(rewriter.create<arith::ConstantIndexOp>(loc, dim));
-        if (padded.size() <= 2) {
-          validExtents.push_back(rewriter.create<arith::ConstantIndexOp>(loc, validDim));
-        }
-      }
-      reshaped = rewriter.create<pypto::ReshapeOp>(loc, pyptoExtentType(paddedType, ValueRange(extents)),
-                                                   mapped(rewriter, vector), mapped(rewriter, ValueRange(extents)),
-                                                   mapped(rewriter, ValueRange(validExtents)));
-    }
-    rewriter.create<pypto::StoreOp>(loc, reshaped, mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()));
+    rewriter.create<pypto::StoreOp>(loc, input, mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()));
     return success();
   }
 
@@ -2917,18 +1900,6 @@ static std::optional<pypto::ReduceKind> reduceKind(vector::CombiningKind kind) {
     default:
       return std::nullopt;
   }
-}
-
-/// Reads one element out of a tile.
-static Value readTileElement(ConversionPatternRewriter &rewriter, Location loc, Type resultType, Value tile,
-                             ArrayRef<int64_t> index) {
-  SmallVector<Value> coords;
-  coords.reserve(index.size());
-  llvm::transform(index, std::back_inserter(coords),
-                  [&](int64_t k) { return rewriter.create<arith::ConstantIndexOp>(loc, k); });
-  return rewriter
-    .create<pypto::ReadOp>(loc, pyptoType(resultType), mapped(rewriter, tile), mapped(rewriter, ValueRange(coords)))
-    .getResult();
 }
 
 /// Rewrites reductions onto the PyPTO reduction families:
@@ -3016,36 +1987,6 @@ class ReductionPattern : public OpConversionPattern<ReductionOp> {
       }
       scratchShape = std::move(*bounds);
     }
-    if (Operation *def = op.getVector().getDefiningOp()) {
-      for (Value operand : def->getOperands()) {
-        if (!isa<ShapedType>(operand.getType())) {
-          continue;
-        }
-        SmallVector<int64_t> operandBounds;
-        if (auto bounds = tileAllocationShape(operand, 1)) {
-          operandBounds = *bounds;
-        }
-        SmallVector<int64_t> downstreamBounds;
-        collectSiblingAllocationBounds(operand, 0, downstreamBounds);
-        if (operandBounds.empty()) {
-          operandBounds = std::move(downstreamBounds);
-        } else if (operandBounds.size() == downstreamBounds.size()) {
-          for (unsigned axisIdx = 0; axisIdx < operandBounds.size(); ++axisIdx) {
-            if (!ShapedType::isDynamic(downstreamBounds[axisIdx])) {
-              operandBounds[axisIdx] = std::max(operandBounds[axisIdx], downstreamBounds[axisIdx]);
-            }
-          }
-        }
-        if (scratchShape.size() != operandBounds.size()) {
-          continue;
-        }
-        for (unsigned axisIdx = 0; axisIdx < scratchShape.size(); ++axisIdx) {
-          if (!ShapedType::isDynamic(operandBounds[axisIdx])) {
-            scratchShape[axisIdx] = std::max(scratchShape[axisIdx], operandBounds[axisIdx]);
-          }
-        }
-      }
-    }
     Value tmp = createTmpTile(rewriter, loc, scratchShape, shaped.getElementType());
     Value reduced =
       rewriter.create<pypto::ReductionOp>(loc, pyptoType(resultType), kind, axis, mapped(rewriter, op.getVector()), tmp)
@@ -3094,92 +2035,9 @@ class ReductionPattern : public OpConversionPattern<ReductionOp> {
       rewriter.replaceOp(op, input);
       return success();
     }
-    SmallVector<int64_t> origin(shape.size(), 0);
-    rewriter.replaceOp(op, readTileElement(rewriter, loc, pyptoResultType(op->getResult(0)), input, origin));
-    return success();
+    return rewriter.notifyMatchFailure(op, "scalar reduction result requires tile consumers");
   }
 };
-
-/// Raises `bound` onto `siblingBounds[axis]`, initializing the bounds vector
-/// on first use and keeping the per-axis maximum.
-static void raiseSiblingBound(SmallVectorImpl<int64_t> &siblingBounds, unsigned rank, unsigned axis, int64_t bound) {
-  if (siblingBounds.empty()) {
-    siblingBounds.assign(rank, ShapedType::kDynamic);
-  }
-  siblingBounds[axis] =
-    ShapedType::isDynamic(siblingBounds[axis]) ? bound : std::max(siblingBounds[axis], bound);
-}
-
-/// The sibling allocation: PTOAS lays every tile in the block onto one
-/// grid, so the carrier/constant a broadcast materializes must also
-/// cover the allocation of the operands its result merges with -- e.g.
-/// a row grid the load padded from 139 to 140 -- or the expand/add
-/// that combines them mismatches at compile time. Only the operands
-/// sitting next to this broadcast inside its direct consumers carry
-/// that grid; the values feeding those operands resolve through
-/// `tileAllocationShape` (loads, carriers, lifted views, expands).
-template <typename BroadcastOp>
-static void collectBroadcastSiblingBounds(BroadcastOp op, unsigned rank, SmallVectorImpl<int64_t> &siblingBounds) {
-  for (Operation *user : op->getResult(0).getUsers()) {
-    for (Value operand : user->getOperands()) {
-      if (operand == op->getResult(0) || !isa<ShapedType>(operand.getType())) {
-        continue;
-      }
-      auto shape = tileAllocationShape(operand, 1);
-      if (!shape || shape->size() != rank) {
-        continue;
-      }
-      for (unsigned axis = 0; axis < rank; ++axis) {
-        if (ShapedType::isDynamic((*shape)[axis])) {
-          continue;
-        }
-        raiseSiblingBound(siblingBounds, rank, axis, (*shape)[axis]);
-      }
-    }
-  }
-}
-
-/// A rank-1 tile lifted onto a rank-2 result materializes as an
-/// expand of the reshaped source onto this zero carrier, and that
-/// reshape spells the allocated extent the source's read padded it
-/// to (9 fp32 elements align to 16). The carrier must cover the
-/// same extent on the identity-mapped axis -- also exactly what
-/// `tileAllocationShape`'s lift branch reports to sibling queries
-/// -- or the expand combines a [9, cols] carrier with a [16, 1]
-/// vector and every downstream tile mismatches at compile time.
-template <typename BroadcastOp>
-static void liftBroadcastIdentityBound(BroadcastOp op, unsigned rank, SmallVectorImpl<int64_t> &siblingBounds) {
-  if (rank != 2 || op.getDimension().size() != 1 || op.getDimension()[0] < 0 ||
-      op.getDimension()[0] >= static_cast<int64_t>(rank)) {
-    return;
-  }
-  auto srcType = dyn_cast<npuvector::NPUVectorType>(op.getSource().getType());
-  if (!srcType || srcType.getRank() != 1) {
-    return;
-  }
-  auto srcAlloc = tileAllocationShape(op.getSource());
-  if (!srcAlloc || srcAlloc->size() != 1 || ShapedType::isDynamic((*srcAlloc)[0])) {
-    return;
-  }
-  raiseSiblingBound(siblingBounds, rank, static_cast<unsigned>(op.getDimension()[0]), (*srcAlloc)[0]);
-}
-
-/// Pads a constant allocation bound for one result axis of a dynamic
-/// broadcast: the contiguous axis and the axes surviving a downstream
-/// partial reduction pad (by that reduction's result dtype), matching the
-/// extent a dynamic transfer_read allocates, so broadcast tiles stay
-/// shape-compatible with the loads they combine with; other leading axes
-/// stay unpadded for the same reason the read side leaves them alone.
-/// The sibling grid raises the bound the same way.
-static int64_t padBroadcastAxisBound(int64_t bound, unsigned axis, unsigned rank, unsigned elemBytes,
-                                     const SmallVectorImpl<ReductionAxisPad> &pads,
-                                     const SmallVectorImpl<int64_t> &siblingBounds) {
-  int64_t padded = padAllocationExtent(bound, axis, rank, elemBytes, pads);
-  if (axis < siblingBounds.size() && !ShapedType::isDynamic(siblingBounds[axis])) {
-    padded = std::max(padded, siblingBounds[axis]);
-  }
-  return padded;
-}
 
 template <typename BroadcastOp>
 static FailureOr<SmallVector<Value>> buildBroadcastExtents(BroadcastOp op, ShapedType resultType, Location loc,
@@ -3190,42 +2048,16 @@ static FailureOr<SmallVector<Value>> buildBroadcastExtents(BroadcastOp op, Shape
   if constexpr (std::is_same_v<BroadcastOp, npuvector::BroadcastOp>) {
     ValueRange dynamicSizes = op.getDynamicSizes();
     ValueRange maxSizes = op.getMaxSizes();
-    unsigned rank = resultType.getShape().size();
-    unsigned numDynamic = llvm::count(resultType.getShape(), ShapedType::kDynamic);
-    // `dynamicSizes` follows one of two conventions: per-dynamic-? (one
-    // value per `?` extent) or per-tile-dimension (one value per dim, as
-    // the linalg vectorization stamps them). An all-dynamic result spells
-    // both identically, and keeps the per-dynamic-? reading.
-    bool perDim = dynamicSizes.size() == rank && rank != numDynamic;
-    if (!perDim && dynamicSizes.size() != numDynamic) {
+    auto indices = extentOperandIndices(resultType, dynamicSizes.size());
+    if (failed(indices)) {
       return rewriter.notifyMatchFailure(op, "dynamic sizes must match the broadcast's dynamic extents");
     }
     SmallVector<Value> shapeValues;
-    SmallVector<ReductionAxisPad> pads;
-    collectReductionAxisPads(op->getResult(0), 0, pads);
-    SmallVector<int64_t> siblingBounds;
-    collectBroadcastSiblingBounds(op, rank, siblingBounds);
-    liftBroadcastIdentityBound(op, rank, siblingBounds);
-    unsigned elemBytes = resultType.getElementType().getIntOrFloatBitWidth() / 8;
-    unsigned dynIdx = 0;
-    for (auto [axis, dim] : llvm::enumerate(resultType.getShape())) {
-      if (dim == ShapedType::kDynamic) {
-        Value alloc = perDim ? (axis < maxSizes.size() ? maxSizes[axis] : dynamicSizes[axis])
-                             : (dynIdx < maxSizes.size() ? maxSizes[dynIdx] : dynamicSizes[dynIdx]);
-        if (auto bound = constIndexValue(alloc)) {
-          int64_t padded = padBroadcastAxisBound(*bound, axis, rank, elemBytes, pads, siblingBounds);
-          if (padded != *bound) {
-            alloc = rewriter.create<arith::ConstantIndexOp>(loc, padded);
-          }
-        }
-        shapeValues.push_back(alloc);
-        ++dynIdx;
+    for (auto [dim, index] : llvm::zip_equal(resultType.getShape(), *indices)) {
+      if (ShapedType::isDynamic(dim)) {
+        shapeValues.push_back(*index < maxSizes.size() ? maxSizes[*index] : dynamicSizes[*index]);
       } else {
-        // A static axis surviving a downstream reduction pads too: the
-        // allocation must cover the reduction's result rows. The
-        // sibling grid raises it the same way.
-        int64_t padded = padBroadcastAxisBound(dim, axis, rank, elemBytes, pads, siblingBounds);
-        shapeValues.push_back(rewriter.create<arith::ConstantIndexOp>(loc, padded));
+        shapeValues.push_back(rewriter.create<arith::ConstantIndexOp>(loc, dim));
       }
     }
     return shapeValues;
@@ -3305,7 +2137,6 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
                                   const SmallVector<int64_t> &vecAlloc, const SmallVector<int64_t> &destShape,
                                   const SmallVector<Value> &destBounds, ConversionPatternRewriter &rewriter) {
   auto constant = [&](int64_t v) { return rewriter.create<arith::ConstantIndexOp>(loc, v); };
-  unsigned elemBytes = std::max<unsigned>(1, shapedResult.getElementType().getIntOrFloatBitWidth() / 8);
   int64_t staticRows = 1;
   bool dynamicRows = false;
   for (unsigned axis = 0; axis + 1 < rank; ++axis) {
@@ -3328,18 +2159,7 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
     return rowsExtent;
   };
 
-  // The source may carry a padded trailing identity axis. After the ferry,
-  // the dropped singleton is last, so preserve the padding on the axis
-  // immediately before it while flattening the physical allocation. The
-  // ferry reorders the tracked shape, so the allocation shape arrives
-  // reordered the same way and keeps matching it axis by axis.
-  SmallVector<int64_t> vecAllocShape = vecAlloc;
-  if (!dynamicRows && rank > 1) {
-    unsigned paddedAxis = rank - 1;
-    if (vecShape.back() == 1)
-      paddedAxis = rank - 2;
-    vecAllocShape[paddedAxis] = alignExtentTo32B(vecAllocShape[paddedAxis], elemBytes);
-  }
+  const auto &vecAllocShape = vecAlloc;
   int64_t allocProduct = std::accumulate(vecAllocShape.begin(), vecAllocShape.end(), static_cast<int64_t>(1),
                                          std::multiplies<int64_t>());
   SmallVector<int64_t> vecFlatShape = {dynamicRows ? ShapedType::kDynamic : staticRows, 1};
@@ -3351,15 +2171,17 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
   } else {
     vecFlatExtents.push_back(constant(allocProduct));
     vecFlatExtents.push_back(constant(1));
-    vecFlatValid.push_back(constant(staticRows));
-    vecFlatValid.push_back(constant(1));
+    if (allocProduct != staticRows) {
+      vecFlatValid.push_back(constant(staticRows));
+      vecFlatValid.push_back(constant(1));
+    }
   }
   Value vecFlat = rewriter.create<pypto::ReshapeOp>(
     loc, pyptoExtentType(pyptoType(shapedResult.clone(vecFlatShape)), ValueRange(vecFlatExtents)),
     mapped(rewriter, vec), mapped(rewriter, ValueRange(vecFlatExtents)), mapped(rewriter, ValueRange(vecFlatValid)));
 
   bool dynamicCols = ShapedType::isDynamic(destShape.back());
-  int64_t carrierCols = dynamicCols ? 0 : alignExtentTo32B(destShape.back(), elemBytes);
+  int64_t carrierCols = dynamicCols ? 0 : destShape.back();
   // The carrier's result type spells the valid window ([rows, destCols])
   // so the outbound reshape conserves elements across types; the
   // 32B-aligned allocation rides in `tile_full`'s extents operands,
@@ -3374,7 +2196,7 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
     carrierFlatBounds.push_back(dynamicCols ? destBounds.back() : constant(carrierCols));
   }
   Value carrier =
-    createAlignedTileFull(
+    createTileFull(
       loc, pyptoExtentType(pyptoType(shapedResult.clone(carrierFlatShape)), ValueRange(carrierFlatBounds)),
       rewriter.getStringAttr(zero), mapped(rewriter, ValueRange(carrierFlatBounds)), rewriter)
       .getResult();
@@ -3383,6 +2205,10 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
       .getResult();
   SmallVector<Value> resultExtents;
   SmallVector<Value> resultValid;
+  if (!dynamicRows && !dynamicCols) {
+    return rewriter.create<pypto::ReshapeOp>(loc, pyptoType(shapedResult.clone(destShape)), expanded,
+                                            ValueRange{}, ValueRange{});
+  }
   appendRowExpandResultExtents(destShape, destBounds, dynamicCols, carrierCols, rank, loc, resultExtents, resultValid,
                                rewriter);
   return rewriter
@@ -3423,7 +2249,7 @@ static Value liftDroppedAxis(ShapedType shapedResult, Location loc, StringRef ze
     auto curShaped = cast<ShapedType>(cur.getType());
     Type expandType = curShaped.clone(targetShape);
     Value carrier =
-      createAlignedTileFull(loc, pyptoExtentType(expandType, ValueRange(targetBounds)), rewriter.getStringAttr(zero),
+      createTileFull(loc, pyptoExtentType(expandType, ValueRange(targetBounds)), rewriter.getStringAttr(zero),
                             mapped(rewriter, ValueRange(targetBounds)), rewriter)
         .getResult();
     Value expanded =
@@ -3690,13 +2516,13 @@ static SmallVector<Value> broadcastValidExtents(npuvector::BroadcastOp op, Shape
     return validExtents;
   }
   ValueRange dynamicSizes = op.getDynamicSizes();
-  unsigned rank = resultType.getRank();
-  unsigned numDynamic = llvm::count(resultType.getShape(), ShapedType::kDynamic);
-  bool perDim = dynamicSizes.size() == rank && rank != numDynamic;
-  unsigned dynamicIndex = 0;
-  for (auto [axis, dim] : llvm::enumerate(resultType.getShape())) {
+  auto indices = extentOperandIndices(resultType, dynamicSizes.size());
+  if (failed(indices)) {
+    return validExtents;
+  }
+  for (auto [dim, index] : llvm::zip_equal(resultType.getShape(), *indices)) {
     if (ShapedType::isDynamic(dim)) {
-      validExtents.push_back(dynamicSizes[perDim ? axis : dynamicIndex++]);
+      validExtents.push_back(dynamicSizes[*index]);
     } else {
       validExtents.push_back(rewriter.create<arith::ConstantIndexOp>(loc, dim));
     }
@@ -3704,51 +2530,20 @@ static SmallVector<Value> broadcastValidExtents(npuvector::BroadcastOp op, Shape
   return validExtents;
 }
 
-/// PTOAS lays every tile in the block onto one grid, so the constant or
-/// carrier a scalar broadcast materializes must also allocate the padded
-/// shape of the siblings its result merges with downstream -- e.g. a
-/// [3060] one against a Taylor chain over a load that pads to [3064] --
-/// or the merge mismatches at compile time, the same sibling raise
-/// `ArithConstantPattern` spells for splat constants. A static result
-/// spells no extents, so the raise materializes them per axis; a dynamic
-/// result already carries the sibling grid through `buildBroadcastExtents`.
-///
-/// The raised `tile_full` allocates the padded sibling shape while the
-/// broadcast's own result type stays the valid contract. Name that shape
-/// as the valid extents so the re-view below restores it: a consumer
-/// that pairs the result with a loaded sibling -- e.g. `tile.select`,
-/// whose branches must agree on valid extents -- merges tiles that all
-/// carry the IR shape as their valid region, never the raised
-/// allocation.
-static void raiseStaticSiblingPad(Value result, ShapedType resultType, Location loc, SmallVectorImpl<Value> &extents,
-                                  SmallVectorImpl<Value> &validExtents, ConversionPatternRewriter &rewriter) {
-  if (!extents.empty() || !resultType.hasStaticShape()) {
-    return;
-  }
-  SmallVector<int64_t> siblingBounds;
-  collectSiblingAllocationBounds(result, 0, siblingBounds);
-  if (siblingBounds.size() != static_cast<size_t>(resultType.getRank())) {
-    return;
-  }
-  bool needsPad = false;
-  for (auto [axis, dim] : llvm::enumerate(resultType.getShape())) {
-    if (!ShapedType::isDynamic(siblingBounds[axis]) && siblingBounds[axis] > dim) {
-      needsPad = true;
-      break;
+static Value createLiftedVectorView(npuvector::BroadcastOp op, Type type, ValueRange extents, unsigned axis,
+                                   ConversionPatternRewriter &rewriter) {
+  auto resultType = cast<ShapedType>(op.getResult().getType());
+  SmallVector<Value> valid;
+  if (resultType.isDynamicDim(axis)) {
+    auto indices = extentOperandIndices(resultType, op.getDynamicSizes().size());
+    if (succeeded(indices)) {
+      valid.assign(extents.begin(), extents.end());
+      valid[axis] = op.getDynamicSizes()[*(*indices)[axis]];
     }
   }
-  if (!needsPad) {
-    return;
-  }
-  for (auto [axis, dim] : llvm::enumerate(resultType.getShape())) {
-    int64_t size = dim;
-    if (!ShapedType::isDynamic(siblingBounds[axis])) {
-      size = std::max(size, siblingBounds[axis]);
-    }
-    extents.push_back(rewriter.create<arith::ConstantIndexOp>(loc, size));
-  }
-  std::transform(resultType.getShape().begin(), resultType.getShape().end(), std::back_inserter(validExtents),
-                 [&](int64_t dim) { return rewriter.create<arith::ConstantIndexOp>(loc, dim); });
+  return rewriter.create<pypto::ReshapeOp>(op.getLoc(), pyptoExtentType(type, extents),
+                                          mapped(rewriter, op.getSource()), mapped(rewriter, extents),
+                                          mapped(rewriter, ValueRange(valid)));
 }
 
 /// The reshaped vector of a rank-1→rank-2 lift: [rows, 1] for a row
@@ -3770,12 +2565,11 @@ static std::pair<Type, SmallVector<Value>> liftedVectorView(npuvector::Broadcast
     }
   } else {
     // Static source extent: the allocated bound the view must match.
-    unsigned elemBytes = srcType.getElementType().getIntOrFloatBitWidth() / 8;
     int64_t bound;
     if (auto shape = tileAllocationShape(op.getSource()); shape && shape->size() == 1) {
       bound = (*shape)[0];
     } else {
-      bound = alignExtentTo32B(srcExtent, elemBytes);
+      bound = srcExtent;
     }
     extent = rewriter.create<arith::ConstantIndexOp>(loc, bound);
   }
@@ -3816,35 +2610,73 @@ static std::pair<Type, SmallVector<Value>> liftedVectorView(npuvector::Broadcast
 /// expand still combines same-shaped tiles. The identity-mapped axis
 /// must agree on extent and staticality, or a constant source could
 /// be reshaped past its allocation bound.
-static Value expandSingletonToVector(Value source, Location loc, int64_t cols,
+static Value expandSingletonToVector(Value source, Location loc, int64_t cols, bool preserveFirstRow,
                                                     ConversionPatternRewriter &rewriter) {
   auto tile = dyn_cast<pypto::TileType>(source.getType());
   if (!tile || tile.getRank() > 2 ||
       (tile.getRank() == 2 && !llvm::is_contained(tile.getShape(), 1))) {
     return {};
   }
-  int64_t allocated = alignExtentTo32B(cols, (tile.getElementType().getIntOrFloatBitWidth() + 7) / 8);
+  int64_t allocated = cols;
   auto rowType = pypto::TileType::get(rewriter.getContext(), tile.getElementType(), {1, allocated});
   Value carrier = rewriter.create<pypto::TileFullOp>(loc, rowType, rewriter.getStringAttr("0"), ValueRange{});
-  Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
   if (tile.getRank() == 1) {
     source = reshapeTileOp(rewriter, loc, source, tile.getShape().front(), 1, tile.getElementType());
   } else if (tile.getShape().back() != 1) {
+    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
     auto singleton = pypto::TileType::get(rewriter.getContext(), tile.getElementType(), {1, 1});
     source = rewriter.create<pypto::SliceOp>(loc, singleton, source, rewriter.getDenseI64ArrayAttr({1, 1}),
                                              ValueRange{zero, zero}, DenseI64ArrayAttr{});
   }
   Value expanded = rewriter.create<pypto::RowExpandAddOp>(loc, rowType, carrier, source);
   auto result = pypto::TileType::get(rewriter.getContext(), tile.getElementType(), {allocated});
-  Value row = rewriter.create<pypto::SliceOp>(loc, rowType, expanded, rewriter.getDenseI64ArrayAttr({1, allocated}),
-                                              ValueRange{zero, zero}, DenseI64ArrayAttr{});
-  return rewriter.create<pypto::ReshapeOp>(loc, result, row, ValueRange{}, ValueRange{});
+  if (preserveFirstRow) {
+    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    expanded = rewriter.create<pypto::SliceOp>(loc, rowType, expanded, rewriter.getDenseI64ArrayAttr({1, allocated}),
+                                               ValueRange{zero, zero}, DenseI64ArrayAttr{});
+  }
+  return rewriter.create<pypto::ReshapeOp>(loc, result, expanded, ValueRange{}, ValueRange{});
+}
+
+// A norm that is also stored can acquire extra rows during alignment. Only
+// omit the first-row slice when the row reductions and their clamped result
+// are private to the normalization.
+static bool isPrivateRowNorm(Value value) {
+  auto select = value.getDefiningOp<npuvector::SelectOp>();
+  if (!select) return false;
+  auto cmp = select.getCondition().getDefiningOp<npuvector::CmpFOp>();
+  if (!cmp || !cmp.getResult().hasOneUse() || cmp.getLhs() != select.getFalseValue() ||
+      cmp.getRhs() != select.getTrueValue()) return false;
+  auto sqrt = cmp.getLhs().getDefiningOp<math::SqrtOp>();
+  if (!sqrt || !llvm::all_of(sqrt.getResult().getUsers(), [&](Operation *user) {
+        return user == cmp.getOperation() || user == select.getOperation();
+      })) return false;
+  auto isPrivateReduction = [](Value operand) {
+    auto reduction = operand.getDefiningOp<npuvector::ReductionOp>();
+    if (!reduction || !operand.hasOneUse()) return false;
+    auto vector = dyn_cast<npuvector::NPUVectorType>(reduction.getVector().getType());
+    return vector && vector.getRank() == 1;
+  };
+  Value sum = sqrt.getOperand();
+  if (isPrivateReduction(sum)) return true;
+  auto add = sum.getDefiningOp<arith::AddFOp>();
+  return add && sum.hasOneUse() && isPrivateReduction(add.getLhs()) && isPrivateReduction(add.getRhs());
 }
 
 static LogicalResult materializeSingletonVector(npuvector::BroadcastOp op, ShapedType resultType,
                                                 ConversionPatternRewriter &rewriter) {
-  Value expanded = expandSingletonToVector(mapped(rewriter, op.getSource()), op.getLoc(),
-                                            resultType.getDimSize(0), rewriter);
+  Value source = mapped(rewriter, op.getSource());
+  int64_t cols = resultType.getDimSize(0);
+  bool privateNorm = cols > 1 && isPrivateRowNorm(op.getSource()) &&
+    llvm::all_of(op.getSource().getUsers(), [](Operation *user) {
+      auto broadcast = dyn_cast<npuvector::BroadcastOp>(user);
+      return broadcast && broadcast.getResult().getType().getRank() == 1 &&
+        llvm::all_of(broadcast.getResult().getUsers(), [&](Operation *consumer) {
+          auto div = dyn_cast<arith::DivFOp>(consumer);
+          return div && div.getRhs() == broadcast.getResult() && div.getLhs() != broadcast.getResult();
+        });
+    });
+  Value expanded = expandSingletonToVector(source, op.getLoc(), cols, !privateNorm, rewriter);
   if (!expanded) return failure();
   rewriter.replaceOp(op, expanded);
   return success();
@@ -3889,18 +2721,9 @@ static LogicalResult materializeLiftedBroadcast(npuvector::BroadcastOp op, Shape
   // extent, falling back to an aligned bound when the allocation is
   // not statically resolvable.
   auto [vecType, vecExtents] = liftedVectorView(op, srcType, srcExtent, axis, *extents, rowLift, loc, rewriter);
-  // The reshaped vector stays a bare reshape: its extents spell the
-  // allocated `[rows, 1]` bound literally, so the runtime derives a
-  // clean `[srcValid, 1]` valid region (the unit-axis rank change) and
-  // reads the column-major layout a static `[N, 1]` literal implies —
-  // exactly the src1 contract the expand families check for. Naming
-  // valid extents instead would slice a dynamic `[?, 1]` view whose
-  // row-major layout fails the packed-column check.
-  Value vec = rewriter.create<pypto::ReshapeOp>(loc, pyptoExtentType(vecType, ValueRange(vecExtents)),
-                                                mapped(rewriter, op.getSource()),
-                                                mapped(rewriter, ValueRange(vecExtents)), ValueRange());
+  Value vec = createLiftedVectorView(op, vecType, vecExtents, axis, rewriter);
   std::string zero = isa<FloatType>(resultType.getElementType()) ? "0.0" : "0";
-  Value carrier = createAlignedTileFull(loc, pyptoExtentType(convertedResult, ValueRange(*extents)),
+  Value carrier = createTileFull(loc, pyptoExtentType(convertedResult, ValueRange(*extents)),
                                         rewriter.getStringAttr(zero), mapped(rewriter, ValueRange(*extents)), rewriter)
                     .getResult();
   SmallVector<Value> carrierValid = broadcastValidExtents(op, resultType, loc, rewriter);
@@ -4031,21 +2854,11 @@ class BroadcastPattern : public OpConversionPattern<BroadcastOp> {
       validExtents = broadcastValidExtents(op, resultType, loc, rewriter);
     }
 
-    // PTOAS lays every tile in the block onto one grid, so the constant or
-    // carrier a scalar broadcast materializes must also allocate the padded
-    // shape of the siblings its result merges with downstream; a static
-    // result spells no extents, so the raise materializes them per axis.
-    raiseStaticSiblingPad(op.getResult(), resultType, op.getLoc(), *extents, validExtents, rewriter);
-    if (resultType.getRank() == 0 && validExtents.empty()) {
-      int64_t bytes = (resultType.getElementType().getIntOrFloatBitWidth() + 7) / 8;
-      extents->push_back(rewriter.create<arith::ConstantIndexOp>(loc, alignExtentTo32B(1, bytes)));
-      validExtents.push_back(rewriter.create<arith::ConstantIndexOp>(loc, 1));
-    }
     convertedResult = pyptoExtentType(convertedResult, *extents);
 
     auto materializeFull = [&](StringRef value) -> Value {
       Value full =
-        createAlignedTileFull(loc, pyptoExtentType(convertedResult, ValueRange(*extents)),
+        createTileFull(loc, pyptoExtentType(convertedResult, ValueRange(*extents)),
                               rewriter.getStringAttr(value), mapped(rewriter, ValueRange(*extents)), rewriter)
           .getResult();
       if (validExtents.empty()) {
@@ -4066,11 +2879,24 @@ class BroadcastPattern : public OpConversionPattern<BroadcastOp> {
       Value scalar = mapped(rewriter, op.getSource());
       if (dynamicSingleton) {
         auto tile = dyn_cast<pypto::TileType>(scalar.getType());
-        if (!tile || tile.getRank() != 1) {
-          return rewriter.notifyMatchFailure(op, "expected a rank-1 tile for a scalar broadcast");
+        if (!tile || extents->empty() || validExtents.empty()) {
+          return rewriter.notifyMatchFailure(op, "singleton broadcast requires a tile and an extent");
         }
-        Value index = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-        scalar = rewriter.create<pypto::ReadOp>(loc, pyptoType(tile.getElementType()), scalar, ValueRange{index});
+        Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+        SmallVector<Value> rowExtents{one, mapped(rewriter, extents->front())};
+        SmallVector<Value> rowValid{one, mapped(rewriter, validExtents.front())};
+        Type element = tile.getElementType();
+        Type rowType = pyptoExtentType(convertedResult, rowExtents);
+        Type singleton = pypto::TileType::get(rewriter.getContext(), element, {1, 1});
+        if (scalar.getType() != singleton) {
+          scalar = rewriter.create<pypto::ReshapeOp>(loc, singleton, scalar, ValueRange{}, ValueRange{});
+        }
+        Value carrier = createTileFull(loc, rowType, rewriter.getStringAttr("0"), rowExtents, rewriter);
+        carrier = rewriter.create<pypto::ReshapeOp>(loc, rowType, carrier, rowExtents, rowValid);
+        Value expanded = rewriter.create<pypto::RowExpandAddOp>(loc, rowType, carrier, scalar);
+        rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, convertedResult, expanded,
+                                                       mapped(rewriter, ValueRange(*extents)), ValueRange{});
+        return success();
       }
       std::string zero = isa<FloatType>(scalar.getType()) ? "0.0" : "0";
       Value carrier = materializeFull(zero);
@@ -4146,17 +2972,7 @@ class TileBroadcastFusionPattern : public OpConversionPattern<npuvector::Broadca
     if (failed(lifted)) {
       return rewriter.notifyMatchFailure(op, "dynamic broadcast must carry per-dimension max sizes");
     }
-    // The reshape stays bare like `materializeLiftedBroadcast`: its
-    // extents spell the allocated bound literally, so the runtime derives
-    // a clean `[srcValid, 1]` valid region (the unit-axis rank change)
-    // and reads the column-major layout a static `[N, 1]` literal implies
-    // — the src1 contract the expand families check for. Naming valid
-    // extents instead would degrade into a reshape+slice whose window
-    // inference materializes `min(srcValid, bound)`, and the expand's
-    // row/column count proof could no longer equate the two sides.
-    Value vec = rewriter.create<pypto::ReshapeOp>(
-      op.getLoc(), pyptoExtentType(lifted->first, ValueRange(lifted->second)), mapped(rewriter, op.getSource()),
-      mapped(rewriter, ValueRange(lifted->second)), ValueRange());
+    Value vec = createLiftedVectorView(op, lifted->first, lifted->second, rowLift ? 0 : 1, rewriter);
     for (auto [user, tile] : consumers) {
       // The expand lands at the consumer, not at the broadcast: the
       // tile operand may be defined between the two, and an expand
@@ -4201,9 +3017,7 @@ class TileBroadcastFusionPattern : public OpConversionPattern<npuvector::Broadca
       if (failed(lifted)) {
         continue;
       }
-      Value vec = rewriter.create<pypto::ReshapeOp>(
-        broadcast.getLoc(), pyptoExtentType(lifted->first, ValueRange(lifted->second)),
-        mapped(rewriter, broadcast.getSource()), mapped(rewriter, ValueRange(lifted->second)), ValueRange());
+      Value vec = createLiftedVectorView(broadcast, lifted->first, lifted->second, rowLift ? 0 : 1, rewriter);
       rewriter.replaceOp(op, makeExpand(op, rowLift, operands[1 - broadcastIndex], vec, rewriter)->getResults());
       return true;
     }
@@ -4276,8 +3090,7 @@ class TileBroadcastFusionPattern : public OpConversionPattern<npuvector::Broadca
         // Mirrors `buildBroadcastExtents`.
         Value max = rowLift ? maxSizes[0] : maxSizes[1];
         if (auto bound = constIndexValue(max)) {
-          unsigned elemBytes = srcType.getElementType().getIntOrFloatBitWidth() / 8;
-          extent = rewriter.create<arith::ConstantIndexOp>(loc, alignExtentTo32B(*bound, elemBytes));
+          extent = rewriter.create<arith::ConstantIndexOp>(loc, *bound);
         } else {
           extent = max;
         }
@@ -4290,12 +3103,11 @@ class TileBroadcastFusionPattern : public OpConversionPattern<npuvector::Broadca
       return std::make_pair(vecType, SmallVector<Value>{one, extent});
     }
     // Static source extent: the allocated bound the view must match.
-    unsigned elemBytes = srcType.getElementType().getIntOrFloatBitWidth() / 8;
     int64_t bound;
     if (auto shape = tileAllocationShape(op.getSource()); shape && shape->size() == 1) {
       bound = (*shape)[0];
     } else {
-      bound = alignExtentTo32B(srcExtent, elemBytes);
+      bound = srcExtent;
     }
     Value one = rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(1));
     Value extent = rewriter.create<arith::ConstantIndexOp>(loc, bound);
@@ -4413,12 +3225,9 @@ class BroadcastCmpMaskPattern : public OpConversionPattern<npuvector::BroadcastO
   static Value liftOntoCarrier(Location loc, npuvector::NPUVectorType valueTileType, Value carrier, bool rowLift,
                                Value tile, ConversionPatternRewriter &rewriter) {
     auto tileType = cast<ShapedType>(tile.getType());
-    unsigned elemBytes = tileType.getElementType().getIntOrFloatBitWidth() / 8;
     int64_t bound = tileType.getDimSize(0);
     if (auto shape = tileAllocationShape(tile); shape && shape->size() == 1 && !ShapedType::isDynamic((*shape)[0])) {
       bound = (*shape)[0];
-    } else {
-      bound = alignExtentTo32B(bound, elemBytes);
     }
     Value one = rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(1));
     Value extent = rewriter.create<arith::ConstantIndexOp>(loc, bound);
@@ -4462,12 +3271,10 @@ class BroadcastCmpMaskPattern : public OpConversionPattern<npuvector::BroadcastO
   /// or the expand below mismatches its [1, 32] view against a [2, 4]
   /// carrier and `pl.tile.select` mismatches the tiles it guards.
   static SmallVector<Value> cmpCarrierExtents(ShapedType resultType, npuvector::NPUVectorType lhsType, Value cmpLhs,
-                                              bool rowLift, Location loc, const SmallVectorImpl<ReductionAxisPad> &pads,
-                                              const SmallVectorImpl<int64_t> &siblingBounds,
+                                              bool rowLift, Location loc,
                                               ConversionPatternRewriter &rewriter) {
     unsigned rank = resultType.getRank();
     unsigned identityAxis = rowLift ? 0 : 1;
-    unsigned elemBytes = lhsType.getElementType().getIntOrFloatBitWidth() / 8;
     SmallVector<Value> carrierExtents;
     for (unsigned axis = 0; axis < rank; ++axis) {
       int64_t bound;
@@ -4479,14 +3286,9 @@ class BroadcastCmpMaskPattern : public OpConversionPattern<npuvector::BroadcastO
         if (auto shape = tileAllocationShape(cmpLhs); shape && shape->size() == 1 &&
                                                         !ShapedType::isDynamic((*shape)[0])) {
           bound = (*shape)[0];
-        } else {
-          bound = alignExtentTo32B(bound, elemBytes);
         }
       } else {
-        bound = padAllocationExtent(resultType.getDimSize(axis), axis, rank, elemBytes, pads);
-      }
-      if (axis < siblingBounds.size() && !ShapedType::isDynamic(siblingBounds[axis])) {
-        bound = std::max(bound, siblingBounds[axis]);
+        bound = resultType.getDimSize(axis);
       }
       carrierExtents.push_back(rewriter.create<arith::ConstantIndexOp>(loc, bound));
     }
@@ -4508,7 +3310,7 @@ class BroadcastCmpMaskPattern : public OpConversionPattern<npuvector::BroadcastO
     if (auto broadcast = rhs.getDefiningOp<npuvector::BroadcastOp>()) rhs = broadcast.getSource();
     if (!isa<FloatType, IntegerType>(rhs.getType())) return failure();
     Value lhs = expandSingletonToVector(mapped(rewriter, cmp->getOperand(0)), op.getLoc(),
-                                         resultType.getDimSize(0), rewriter);
+                                         resultType.getDimSize(0), /*preserveFirstRow=*/true, rewriter);
     if (!lhs) return failure();
     Type maskType = pyptoType(op.getResult().getType(), cast<pypto::TileType>(lhs.getType()).getShape());
     Value mask = rewriter.create<pypto::CmpOp>(op.getLoc(), maskType, *predicate, lhs, mapped(rewriter, rhs));
@@ -4554,44 +3356,15 @@ class BroadcastCmpMaskPattern : public OpConversionPattern<npuvector::BroadcastO
     // element type. The lift below promotes a rank-1 tile onto it.
     auto valueTileType = cast<npuvector::NPUVectorType>(lhsType.clone(resultType.getShape()));
     std::string zero = isa<FloatType>(lhsType.getElementType()) ? "0.0" : "0";
-    // PTOAS lays every tile in the block onto one grid, so the zero
-    // carrier must cover the allocation that grid gives the mask's
-    // consumers: the aligned bound each result axis allocates (the
-    // comparison tile's allocated extent on the lifted axis) and the
-    // allocated extents of the value tiles the guarding select
-    // combines -- never the valid extents the result type carries, or
-    // the expand below mismatches its [1, 32] view against a [2, 4]
-    // carrier and `pl.tile.select` mismatches the tiles it guards.
-    unsigned rank = resultType.getRank();
-    unsigned elemBytes = lhsType.getElementType().getIntOrFloatBitWidth() / 8;
-    SmallVector<ReductionAxisPad> pads;
-    collectReductionAxisPads(op->getResult(0), 0, pads);
-    SmallVector<int64_t> siblingBounds;
-    collectBroadcastSiblingBounds(op, rank, siblingBounds);
     SmallVector<Value> carrierExtents =
-      cmpCarrierExtents(resultType, lhsType, cmpLhs, rowLift, loc, pads, siblingBounds, rewriter);
+      cmpCarrierExtents(resultType, lhsType, cmpLhs, rowLift, loc, rewriter);
     auto carrierType = lhsType.getElementType().isInteger(8)
                          ? cast<npuvector::NPUVectorType>(cast<ShapedType>(valueTileType).clone(rewriter.getF16Type()))
                          : valueTileType;
     Value carrier =
-      createAlignedTileFull(loc, pyptoExtentType(carrierType, ValueRange(carrierExtents)),
+      createTileFull(loc, pyptoExtentType(carrierType, ValueRange(carrierExtents)),
                             rewriter.getStringAttr(zero), mapped(rewriter, ValueRange(carrierExtents)), rewriter)
         .getResult();
-    // The carrier allocates the padded sibling shape while valueTileType
-    // names the valid contract; re-view it back down to that valid region:
-    // the expand preserves the target tile's valid shape, tile.cmps packs
-    // the source's valid extent into the predicate mask, and tile.select
-    // checks that mask against the valid extents of the value branches it
-    // guards -- a carrier left at the padded valid extent would pack
-    // ceil(32/8) mask columns where the select expects ceil(valid/8).
-    SmallVector<Value> carrierValid;
-    std::transform(resultType.getShape().begin(), resultType.getShape().end(), std::back_inserter(carrierValid),
-                   [&](int64_t dim) { return rewriter.create<arith::ConstantIndexOp>(loc, dim); });
-    carrier = rewriter
-                .create<pypto::ReshapeOp>(loc, pyptoExtentType(carrierType, ValueRange(carrierExtents)), carrier,
-                                          mapped(rewriter, ValueRange(carrierExtents)),
-                                          mapped(rewriter, ValueRange(carrierValid)))
-                .getResult();
     Value liftedLhs = liftOntoCarrier(loc, valueTileType, carrier, rowLift, cmpLhs, rewriter);
     // A scalar rhs re-rides the tile-scalar comparison; a tile rhs lifts.
     // A rhs that merely broadcasts a scalar passes through to that
@@ -5086,7 +3859,7 @@ static Value materializeSelectBranch(Value branch, bool staticShape, Type conver
   if (!text) {
     return Value();
   }
-  return createAlignedTileFull(loc, pyptoExtentType(convertedResult, ValueRange{}), rewriter.getStringAttr(*text),
+  return createTileFull(loc, pyptoExtentType(convertedResult, ValueRange{}), rewriter.getStringAttr(*text),
                                ValueRange{}, rewriter)
     .getResult();
 }
@@ -5098,32 +3871,6 @@ static Value materializeSelectBranch(Value branch, bool staticShape, Type conver
 /// type too -- the verifiers only check the element count against the
 /// full's own type and the select demands the branches match its result
 /// shape verbatim.
-static Value padSelectBranchFull(pypto::TileFullOp full, int64_t paddedCols, ArrayRef<int64_t> validShape,
-                                 Type convertedResult, Location loc, ConversionPatternRewriter &rewriter) {
-  SmallVector<Value> extents;
-  SmallVector<Value> validExtents;
-  for (unsigned axis = 0; axis < validShape.size(); ++axis) {
-    int64_t allocation = axis + 1 == validShape.size() ? paddedCols : validShape[axis];
-    extents.push_back(rewriter.create<arith::ConstantIndexOp>(loc, allocation));
-    validExtents.push_back(rewriter.create<arith::ConstantIndexOp>(loc, validShape[axis]));
-  }
-  auto paddedFull = createAlignedTileFull(loc, pyptoExtentType(convertedResult, ValueRange(extents)),
-                                          full.getValueAttr(), mapped(rewriter, ValueRange(extents)), rewriter);
-  return rewriter.create<pypto::ReshapeOp>(loc, pyptoExtentType(convertedResult, ValueRange(extents)), paddedFull,
-                                           mapped(rewriter, ValueRange(extents)),
-                                           mapped(rewriter, ValueRange(validExtents)));
-}
-
-/// Rewrites a select into `pypto.select`: the runtime's composite
-/// `pl.tile.select` synthesizes the architecture-defined scratch tile, so
-/// no scratch is materialized here and dynamic result shapes are legal.
-/// Constant scalar branches are materialized as `pypto.tile_full` (which
-/// needs static shapes, since the extents would otherwise be unknown);
-/// tile branches use their mapped target values. Scalar selects (e.g. the
-/// branchless floordiv chain left by the built-in affine lowering) keep
-/// the arith op; convert-pypto-to-emitpy lowers it onto the `select`
-/// pseudo-callee, which the translator prints as a Python conditional
-/// expression.
 template <typename SelectOp>
 class SelectPattern : public OpConversionPattern<SelectOp> {
  public:
@@ -5173,34 +3920,6 @@ class SelectPattern : public OpConversionPattern<SelectOp> {
       return rewriter.notifyMatchFailure(op,
                                          "select branches must be tiles, or constant scalars on a "
                                          "statically shaped select");
-    }
-
-    // Both branches materialized as full tiles: the full's own dtype may
-    // already lay 32-byte-aligned rows that a downstream cast narrows
-    // below the alignment -- a cast clones the source tile's allocation
-    // (`DeduceTileCastType`), so an INT32 select over [2704] whose result
-    // feeds a FP16-then-INT8 chain makes the INT8 tile inherit 2704-byte
-    // rows, which `pto.alloc_tile` rejects. Pad the fulls' allocation to
-    // the narrowest downstream dtype and trim the valid region back to
-    // the source shape. Both branches take the same treatment so the
-    // frontend's shape/valid/dtype equality still holds, and the emitpy
-    // lowering turns the valid-carrying reshape into the reshape+slice
-    // sandwich the runtime accepts. A mixed branch (one tile value, one
-    // constant) keeps the unpadded form: its geometry must match the
-    // tile branch, which this pad cannot know.
-    auto trueFull = trueBranch.getDefiningOp<pypto::TileFullOp>();
-    auto falseFull = falseBranch.getDefiningOp<pypto::TileFullOp>();
-    if (trueFull && falseFull) {
-      int64_t cols = resultType.getShape().back();
-      auto minBytes = castChainMinElemBytes(op->getResult(0));
-      if (minBytes && cols > 0 && (cols * static_cast<int64_t>(*minBytes)) % 32 != 0) {
-        int64_t paddedCols = alignExtentTo32B(cols, *minBytes);
-        ArrayRef<int64_t> validShape = resultType.getShape();
-        trueBranch = padSelectBranchFull(trueFull, paddedCols, validShape, convertedResult, loc, rewriter);
-        falseBranch = padSelectBranchFull(falseFull, paddedCols, validShape, convertedResult, loc, rewriter);
-        rewriter.eraseOp(trueFull);
-        rewriter.eraseOp(falseFull);
-      }
     }
 
     // The target result carries the physical allocation, while branch
@@ -5486,37 +4205,57 @@ class ReinterpretCastPattern : public OpConversionPattern<memref::ReinterpretCas
   }
 };
 
-/// Rewrites an NPU vector extract_slice into the PyPTO slice view. Dynamic
-/// slice sizes use the source tile's static allocation bound as the window;
-/// the result type remains dynamic so tail extents continue through the
-/// vectorized arithmetic and memory operations.
 class ExtractSlicePattern : public OpConversionPattern<npuvector::ExtractSliceOp> {
  public:
   using OpConversionPattern<npuvector::ExtractSliceOp>::OpConversionPattern;
 
-  /// Computes the per-dimension slice window of unit strides: the static
-  /// size when the slice spells one, otherwise the source's whole bound.
-  /// Fails on a non-unit stride, a dynamic source bound, or a size that
-  /// escapes the bound.
+  // The physical window must fit the source allocation. Runtime slice sizes
+  // narrow that window without changing its allocation.
+  static int64_t sliceSourceBound(ShapedType sourceType, ShapedType convertedType,
+                                  const AllocationShape &allocation, unsigned dim) {
+    int64_t bound = sourceType.getDimSize(dim);
+    if (ShapedType::isDynamic(bound)) {
+      if (convertedType && convertedType.getRank() == sourceType.getRank()) {
+        bound = convertedType.getDimSize(dim);
+      }
+      if (ShapedType::isDynamic(bound) && allocation &&
+          allocation->size() == static_cast<size_t>(sourceType.getRank())) {
+        bound = (*allocation)[dim];
+      }
+    }
+    return bound;
+  }
+
   static LogicalResult sliceWindowFor(ConversionPatternRewriter &rewriter, npuvector::ExtractSliceOp op,
-                                      npuvector::NPUVectorType sourceType, SmallVectorImpl<int64_t> &window) {
-    window.reserve(sourceType.getRank());
-    for (unsigned dim = 0; dim < sourceType.getRank(); ++dim) {
-      if (auto stride = constIndexValue(op.getStrides()[dim]); !stride || *stride != 1) {
+                                      ShapedType sourceType, ShapedType convertedType,
+                                      SmallVectorImpl<int64_t> &window) {
+    auto allocation = tileAllocationShape(op.getSource());
+    unsigned dim = 0;
+    for (Value stride : op.getStrides()) {
+      if (constIndexValue(stride) != 1) {
         return rewriter.notifyMatchFailure(op, "only unit strides are supported");
       }
-      int64_t bound = sourceType.getDimSize(dim);
-      if (ShapedType::isDynamic(bound)) {
-        return rewriter.notifyMatchFailure(op, "dynamic source bounds are unsupported");
+      int64_t bound = sliceSourceBound(sourceType, convertedType, allocation, dim);
+      auto offset = constIndexValue(op.getOffsets()[dim]);
+      auto size = constIndexValue(op.getSizes()[dim]);
+      if (offset && (*offset < 0 || (!ShapedType::isDynamic(bound) && *offset >= bound))) {
+        return rewriter.notifyMatchFailure(op, "slice offset is outside the allocation");
       }
-      if (auto size = constIndexValue(op.getSizes()[dim]); size) {
-        if (*size <= 0 || *size > bound) {
-          return rewriter.notifyMatchFailure(op, "slice size exceeds source bound");
+      if (!ShapedType::isDynamic(bound) && offset) {
+        bound -= *offset;
+      }
+      if (size) {
+        if (*size <= 0 || (!ShapedType::isDynamic(bound) && *size > bound)) {
+          return rewriter.notifyMatchFailure(op, "slice size exceeds the allocation");
         }
         window.push_back(*size);
       } else {
+        if (!offset || ShapedType::isDynamic(bound) || bound <= 0) {
+          return rewriter.notifyMatchFailure(op, "dynamic slice needs a bounded window and constant offset");
+        }
         window.push_back(bound);
       }
+      ++dim;
     }
     return success();
   }
@@ -5533,7 +4272,7 @@ class ExtractSlicePattern : public OpConversionPattern<npuvector::ExtractSliceOp
       return rewriter.notifyMatchFailure(op, "slice ranges must match source rank");
     }
     SmallVector<int64_t> window;
-    if (failed(sliceWindowFor(rewriter, op, sourceType, window))) {
+    if (failed(sliceWindowFor(rewriter, op, sourceType, dyn_cast<ShapedType>(adaptor.getSource().getType()), window))) {
       return failure();
     }
     SmallVector<unsigned> droppedDims;
@@ -5559,8 +4298,25 @@ class ExtractSlicePattern : public OpConversionPattern<npuvector::ExtractSliceOp
     if (!droppedDims.empty()) {
       dropDimsAttr = rewriter.getDenseI64ArrayAttr(llvm::to_vector_of<int64_t>(droppedDims));
     }
-    rewriter.replaceOpWithNewOp<pypto::SliceOp>(op, pyptoResultType(op.getResult()), adaptor.getSource(), window,
-                                                adaptor.getOffsets(), dropDimsAttr);
+    SmallVector<int64_t> shape;
+    SmallVector<Value> validExtents;
+    bool needsValidExtents = false;
+    for (int64_t axis : op.getKeepDims()) {
+      shape.push_back(window[axis]);
+      validExtents.push_back(adaptor.getSizes()[axis]);
+      needsValidExtents |= !constIndexValue(op.getSizes()[axis]).has_value();
+    }
+    Type tileType = pyptoType(resultType, shape);
+    Value slice = rewriter.create<pypto::SliceOp>(op.getLoc(), tileType, adaptor.getSource(), window,
+                                                  adaptor.getOffsets(), dropDimsAttr);
+    if (needsValidExtents) {
+      // Reshape carries the runtime region in the existing PyPTO dialect.
+      SmallVector<Value> extents;
+      std::transform(shape.begin(), shape.end(), std::back_inserter(extents),
+                     [&](int64_t dim) { return rewriter.create<arith::ConstantIndexOp>(op.getLoc(), dim); });
+      slice = rewriter.create<pypto::ReshapeOp>(op.getLoc(), tileType, slice, extents, validExtents);
+    }
+    rewriter.replaceOp(op, slice);
     return success();
   }
 };
@@ -6020,13 +4776,7 @@ class LocalTilePattern : public OpConversionPattern<pypto::LocalTileOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(pypto::LocalTileOp op, OpAdaptor,
                                 ConversionPatternRewriter &rewriter) const override {
-    auto type = cast<ShapedType>(op.getResult().getType());
-    SmallVector<int64_t> shape(type.getShape());
-    // A BF16 load can retain its 32-byte row alignment after casting to
-    // FP32. Reserve 64-byte rows for the local accumulator as well.
-    int64_t alignment = akg::pto::localTileAlignment(type.getElementType());
-    shape.back() = llvm::divideCeil(shape.back(), alignment) * alignment;
-    rewriter.replaceOpWithNewOp<pypto::CreateTileOp>(op, pyptoType(op.getResult().getType(), shape), ValueRange{});
+    rewriter.replaceOpWithNewOp<pypto::CreateTileOp>(op, pyptoType(op.getResult().getType()), ValueRange{});
     return success();
   }
 };
@@ -6036,21 +4786,8 @@ class LocalAssignPattern : public OpConversionPattern<pypto::AssignOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult matchAndRewrite(pypto::AssignOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const override {
-    Value value = adaptor.getValue();
-    auto destType = cast<pypto::TileType>(adaptor.getDest().getType());
-    auto sourceType = cast<pypto::TileType>(value.getType());
-    if (sourceType.getShape() != destType.getShape()) {
-      auto rowType = pypto::TileType::get(rewriter.getContext(), sourceType.getElementType(),
-                                         {1, sourceType.getShape().back()});
-      value = rewriter.create<pypto::ReshapeOp>(op.getLoc(), rowType, value, ValueRange{}, ValueRange{});
-      auto paddedType = pypto::TileType::get(rewriter.getContext(), sourceType.getElementType(),
-                                            {1, destType.getShape().back()});
-      value = rewriter.create<pypto::FillPadExpandOp>(op.getLoc(), paddedType, value,
-                                                    rewriter.getStringAttr("zero"));
-      value = rewriter.create<pypto::ReshapeOp>(op.getLoc(), destType, value, ValueRange{}, ValueRange{});
-    }
     auto attrs = op->getAttrs();
-    auto assign = rewriter.replaceOpWithNewOp<pypto::AssignOp>(op, adaptor.getDest(), value);
+    auto assign = rewriter.replaceOpWithNewOp<pypto::AssignOp>(op, adaptor.getDest(), adaptor.getValue());
     assign->setAttrs(attrs);
     return success();
   }
@@ -6079,25 +4816,13 @@ static LogicalResult promoteAllocsToOutputs(func::FuncOp funcOp, Block &entry, D
     if (failed(getPrivateWorkspaceGrid(allocOp, result, bufferType, blockIndex, blockCount))) {
       return failure();
     }
-    // An allocation inside a parallel region is private to each instance.
-    // Preserve that ownership when exposing its backing storage in the ABI.
-    // Pad each region to a cache line so scalar stores cannot share a line.
+    // Give each parallel instance its own logical range in the GM workspace.
     if (blockIndex && blockCount && bufferType.hasStaticShape()) {
       OpBuilder builder(allocOp);
       SmallVector<int64_t> shape(bufferType.getShape());
-      // A rank-zero buffer holds one scalar per block; treat it as a single
-      // element row so it gets its own padded slot in the backing workspace.
       if (shape.empty()) shape.push_back(1);
-      auto trailingShape = ArrayRef<int64_t>(shape).drop_front();
-      int64_t rowBytes = std::accumulate(trailingShape.begin(), trailingShape.end(),
-                                         int64_t(bufferType.getElementTypeBitWidth() / 8), std::multiplies<int64_t>());
-      int64_t alignment = 64 / std::gcd(int64_t(64), rowBytes);
-      int64_t stride = llvm::divideCeil(shape[0], alignment) * alignment;
-      shape[0] = stride * *blockCount;
-      // Loads and stores must capture the very same GM tensor parameter.
-      // A flat load plus a reshaped store becomes two opaque kernel pointers;
-      // PTOAS cannot infer their alias and can omit the store-to-load fence.
-      // Give rank-one workspaces their canonical 2D backing shape up front.
+      int64_t stride = shape.front();
+      shape.front() = stride * *blockCount;
       bool addLeadingDimension = shape.size() == 1;
       if (addLeadingDimension) shape.insert(shape.begin(), 1);
       auto backingType = MemRefType::get(shape, bufferType.getElementType());
@@ -6150,6 +4875,16 @@ static LogicalResult storeTileReturn(OpBuilder &builder, Block &entry, DenseSet<
 static void storeScalarReturn(OpBuilder &builder, Block &entry, DenseSet<unsigned> &outArgs, func::ReturnOp ret,
                               Value operand) {
   Type type = operand.getType();
+  if (auto reduction = operand.getDefiningOp<npuvector::ReductionOp>();
+      reduction && llvm::all_of(operand.getUsers(), [](Operation *user) { return isa<func::ReturnOp>(user); })) {
+    operand.setType(npuvector::NPUVectorType::get({}, type));
+    auto output = MemRefType::get({1}, type);
+    BlockArgument newArg = entry.addArgument(output, ret.getLoc());
+    Value zero = builder.create<arith::ConstantIndexOp>(ret.getLoc(), 0);
+    builder.create<npuvector::TransferWriteOp>(ret.getLoc(), TypeRange{}, operand, newArg, ValueRange{zero}, Value());
+    outArgs.insert(newArg.getArgNumber());
+    return;
+  }
   auto vecType = VectorType::get({1}, type);
   auto memrefType = MemRefType::get({1}, type);
   BlockArgument newArg = entry.addArgument(memrefType, ret.getLoc());
@@ -6616,6 +5351,18 @@ static void liftScalarCmpSelects(func::FuncOp funcOp) {
   }
 }
 
+static Value addSliceOffset(OpBuilder &builder, Location loc, Value offset, Value windowOffset) {
+  auto windowCst = constIndexValue(windowOffset);
+  if (windowCst && *windowCst == 0) {
+    return offset;
+  }
+  auto offsetCst = constIndexValue(offset);
+  if (windowCst && offsetCst) {
+    return builder.create<arith::ConstantIndexOp>(loc, *offsetCst + *windowCst);
+  }
+  return builder.create<arith::AddIOp>(loc, builder.getIndexType(), offset, windowOffset);
+}
+
 /// One fold step: rewrites every `pypto.load`/`pypto.store` reading through
 /// `slice` to address the slice's base directly, with the window offsets
 /// added onto the memory op's own offsets. Returns whether anything changed.
@@ -6628,7 +5375,8 @@ static void liftScalarCmpSelects(func::FuncOp funcOp) {
 static bool foldSliceIntoMemoryOps(pypto::SliceOp slice) {
   // Rank-reducing views keep their own slice op: the window addresses fewer
   // coordinates than the source has axes.
-  if (slice.getDropDims()) {
+  if (slice.getDropDims() ||
+      !isa<MemRefType, RankedTensorType>(slice.getSource().getType())) {
     return false;
   }
   auto srcType = dyn_cast<ShapedType>(slice.getSource().getType());
@@ -6650,8 +5398,11 @@ static bool foldSliceIntoMemoryOps(pypto::SliceOp slice) {
     return true;
   }
   for (Operation *user : users) {
-    if (!isa<pypto::LoadOp, pypto::StoreOp>(user) ||
-        memOffsets(user).size() != static_cast<size_t>(srcType.getRank())) {
+    auto load = dyn_cast<pypto::LoadOp>(user);
+    auto store = dyn_cast<pypto::StoreOp>(user);
+    bool addressesSlice = (load && load.getSource() == slice.getResult()) ||
+                          (store && store.getDest() == slice.getResult());
+    if (!addressesSlice || memOffsets(user).size() != static_cast<size_t>(srcType.getRank())) {
       return false;
     }
   }
@@ -6661,19 +5412,7 @@ static bool foldSliceIntoMemoryOps(pypto::SliceOp slice) {
     SmallVector<Value> folded;
     folded.reserve(memOffsets(user).size());
     for (auto [offset, windowOffset] : llvm::zip(memOffsets(user), slice.getOffsets())) {
-      auto windowCst = constIndexValue(windowOffset);
-      if (windowCst && *windowCst == 0) {
-        folded.push_back(offset);
-        continue;
-      }
-      auto offsetCst = constIndexValue(offset);
-      if (windowCst && offsetCst) {
-        folded.push_back(builder.create<arith::ConstantIndexOp>(slice.getLoc(), *offsetCst + *windowCst));
-        continue;
-      }
-      // Dynamic offsets ride on scalar arith.addi, which stage two maps
-      // onto the infix addi pseudo-callee.
-      folded.push_back(builder.create<arith::AddIOp>(slice.getLoc(), builder.getIndexType(), offset, windowOffset));
+      folded.push_back(addSliceOffset(builder, slice.getLoc(), offset, windowOffset));
     }
     // load operands are [source, offsets..., padded..., valid...] and store
     // operands [value, dest, offsets...]; the base sits one slot earlier on
@@ -6756,159 +5495,6 @@ static void sinkConstantsIntoSpmd(func::FuncOp funcOp) {
   }
 }
 
-/// A `pypto.read` of a bf16 element cannot live at the orchestration
-/// level: the emitted C++ materializes the scalar as `bfloat16_t`, which
-/// the host compiler can neither `static_cast` to float nor pass through
-/// the runtime `add_scalar` (it rejects non-arithmetic C++ types). When
-/// such a read only feeds -- through widening `pypto.cast`s -- uses inside
-/// an spmd region, the whole chain belongs inside that region instead:
-/// the bf16 tensor then crosses as a plain kernel input (`add_input` has
-/// no dtype restriction) and the read/cast run in the kernel, where they
-/// can use a device tile conversion.
-static void sinkBf16ReadCastsIntoSpmd(func::FuncOp funcOp) {
-  for (pypto::SpmdOp spmd : llvm::to_vector(funcOp.getOps<pypto::SpmdOp>())) {
-    Block *parent = spmd->getBlock();
-    Block &entry = spmd.getBody().front();
-    // Candidates are collected first: the moves below unlink ops from
-    // this block, which would invalidate a live iterator over it.
-    SmallVector<pypto::ReadOp> reads;
-    for (Operation &op : *parent) {
-      if (&op == spmd.getOperation()) {
-        break;
-      }
-      auto read = dyn_cast<pypto::ReadOp>(op);
-      if (read && read.getResult().getType().isBF16()) {
-        reads.push_back(read);
-      }
-    }
-    for (pypto::ReadOp read : reads) {
-      // Walk the widening cast chain while it stays in the parent block;
-      // the chain tail is the value whose uses decide the sink.
-      SmallVector<Operation *> chain;
-      Value value = read.getResult();
-      while (value.hasOneUse()) {
-        Operation *user = *value.getUsers().begin();
-        auto cast = dyn_cast<pypto::CastOp>(user);
-        if (!cast || cast->getBlock() != parent) {
-          break;
-        }
-        chain.push_back(cast);
-        value = cast.getResult();
-      }
-      // Every use of the chain tail must live inside the spmd region;
-      // like above, users may be nested, so they are mapped to their
-      // top-level ancestors in the entry block.
-      llvm::SmallPtrSet<Operation *, 8> ancestors;
-      bool allInside = !value.use_empty();
-      for (Operation *user : value.getUsers()) {
-        Operation *ancestor = entry.findAncestorOpInBlock(*user);
-        if (!ancestor) {
-          allInside = false;
-          break;
-        }
-        ancestors.insert(ancestor);
-      }
-      if (!allInside) {
-        continue;
-      }
-      // The earliest use inside the entry block anchors the insertion.
-      Operation *target = nullptr;
-      for (Operation &entryOp : entry) {
-        if (ancestors.count(&entryOp)) {
-          target = &entryOp;
-          break;
-        }
-      }
-      if (!target) {
-        continue;
-      }
-      // Move the chain tail first so each op lands right before its
-      // consumer, with the read ending up before the first cast.
-      Operation *anchor = target;
-      for (Operation *op : llvm::reverse(chain)) {
-        op->moveBefore(anchor);
-        anchor = op;
-      }
-      read->moveBefore(anchor);
-    }
-  }
-}
-
-/// Widen one aligned BF16 block on the AIV before extracting its scalar.
-/// BiSheng rejects scalar BF16-to-FP32 casts. Only static dense
-/// memrefs are handled here; other layouts retain the original scalar cast.
-static void widenBf16VectorReads(func::FuncOp funcOp) {
-  const int64_t blockElements = alignExtentTo32B(1, /*elemBytes=*/2);
-  SmallVector<pypto::CastOp> casts;
-  funcOp.walk([&](pypto::CastOp castOp) {
-    if (castOp.getResult().getType().isF32() && castOp.getSource().getType().isBF16() &&
-        castOp->getParentOfType<pypto::SpmdOp>()) {
-      casts.push_back(castOp);
-    }
-  });
-  for (pypto::CastOp castOp : casts) {
-    auto read = castOp.getSource().getDefiningOp<pypto::ReadOp>();
-    if (!read) {
-      continue;
-    }
-    Value source = read.getSource();
-    auto type = dyn_cast<MemRefType>(source.getType());
-    if (!type || type.getRank() == 0 || !type.hasStaticShape() || !type.getLayout().isIdentity() ||
-        read.getIndices().size() != static_cast<size_t>(type.getRank())) {
-      continue;
-    }
-    int64_t rowElements = type.getShape().back();
-    if (rowElements <= 0) {
-      continue;
-    }
-
-    // Keep the read at its original position relative to writes. The DMA
-    // starts at the block containing the index and reads only valid elements.
-    OpBuilder builder(read);
-    Location loc = read.getLoc();
-    Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
-    SmallVector<Value> offsets(read.getIndices());
-    SmallVector<Value> coordinates(type.getRank(), zero);
-    Value column = offsets.back();
-    coordinates.back() = column;
-    offsets.back() = zero;
-    Value blockSize;
-    if (rowElements > blockElements) {
-      blockSize = builder.create<arith::ConstantIndexOp>(loc, blockElements);
-      coordinates.back() = builder.create<arith::RemSIOp>(loc, column, blockSize);
-      offsets.back() = builder.create<arith::SubIOp>(loc, column, coordinates.back());
-    }
-    SmallVector<int64_t> shape(type.getRank(), 1);
-    shape.back() = blockElements;
-    auto bf16Tile = pypto::TileType::get(builder.getContext(), builder.getBF16Type(), shape);
-    auto fp32Tile = pypto::TileType::get(builder.getContext(), builder.getF32Type(), shape);
-    SmallVector<Value> padded, valid;
-    if (rowElements % blockElements != 0) {
-      Value one = builder.create<arith::ConstantIndexOp>(loc, 1);
-      Value rowSize = builder.create<arith::ConstantIndexOp>(loc, rowElements);
-      padded.assign(type.getRank(), one);
-      valid.assign(type.getRank(), one);
-      if (blockSize) {
-        padded.back() = blockSize;
-        Value remaining = builder.create<arith::SubIOp>(loc, rowSize, offsets.back());
-        valid.back() = builder.create<pypto::MinOp>(loc, builder.getIndexType(), remaining, blockSize);
-      } else {
-        padded.back() = builder.create<arith::ConstantIndexOp>(loc, blockElements);
-        valid.back() = rowSize;
-      }
-    }
-    Value tile = builder.create<pypto::LoadOp>(loc, bf16Tile, source, ValueRange(offsets), ValueRange(padded),
-                                              ValueRange(valid));
-    Value widened = builder.create<pypto::CastOp>(loc, fp32Tile, tile);
-    Value scalar = builder.create<pypto::ReadOp>(loc, builder.getF32Type(), widened, ValueRange(coordinates));
-    castOp.getResult().replaceAllUsesWith(scalar);
-    castOp.erase();
-    if (read->use_empty()) {
-      read.erase();
-    }
-  }
-}
-
 static void sinkSingletonRead(npuvector::TransferReadOp read, Block &entry) {
   auto tile = dyn_cast<npuvector::NPUVectorType>(read.getVector().getType());
   if (!tile || tile.getRank() != 0 || read.getMask() || read->use_empty() ||
@@ -6978,62 +5564,32 @@ static void sinkSingletonTransferReads(func::FuncOp funcOp) {
 /// signature from the function type, so the parameter itself carries the
 /// [1] shape, and every access of the promoted buffer is re-addressed at
 /// [0].
-static void promoteZeroDimOutArgs(func::FuncOp funcOp) {
+// Promote scalar buffers accessed through the transfer views to the tensor ABI.
+static void promoteZeroDimTransferArgs(func::FuncOp funcOp) {
   Block &entry = funcOp.getBody().front();
-  DenseSet<unsigned> outArgs;
-  for (StringRef attrName : {kOutArgsAttr, kInOutArgsAttr}) {
-    if (auto list = funcOp->getAttrOfType<DenseI64ArrayAttr>(attrName)) {
-      for (int64_t argNo : list.asArrayRef()) {
-        outArgs.insert(static_cast<unsigned>(argNo));
-      }
-    }
-  }
-  SmallVector<BlockArgument> candidates;
+  SmallVector<Type> inputTypes(funcOp.getArgumentTypes());
   for (BlockArgument arg : entry.getArguments()) {
-    auto memrefType = dyn_cast<MemRefType>(arg.getType());
-    if (!memrefType || memrefType.getRank() != 0 || !outArgs.count(arg.getArgNumber())) {
+    auto type = dyn_cast<MemRefType>(arg.getType());
+    if (!type || type.getRank() != 0 || arg.use_empty() ||
+        !llvm::all_of(arg.getUsers(), [](Operation *user) {
+          auto view = dyn_cast<pypto::ReshapeOp>(user);
+          auto result = view ? dyn_cast<MemRefType>(view.getResult().getType()) : MemRefType{};
+          return result && result.hasStaticShape() && result.getNumElements() == 1;
+        })) {
       continue;
     }
-    // Only plain element accesses may be re-addressed; a view of the
-    // buffer keeps the scalar parameter as it came in.
-    bool promotable = true;
-    for (OpOperand &use : arg.getUses()) {
-      if (!isa<pypto::ReadOp, pypto::WriteOp>(use.getOwner())) {
-        promotable = false;
-        break;
-      }
-    }
-    if (promotable) {
-      candidates.push_back(arg);
-    }
-  }
-  if (candidates.empty()) {
-    return;
-  }
-  for (BlockArgument arg : candidates) {
-    auto memrefType = cast<MemRefType>(arg.getType());
-    arg.setType(MemRefType::get({1}, memrefType.getElementType()));
-    for (OpOperand &use : llvm::make_early_inc_range(arg.getUses())) {
-      Operation *access = use.getOwner();
-      OpBuilder builder(access);
-      Value zero = builder.create<arith::ConstantIndexOp>(access->getLoc(), 0);
-      if (auto read = dyn_cast<pypto::ReadOp>(access)) {
-        if (read.getIndices().empty()) {
-          read.getIndicesMutable().append(zero);
-        }
-      } else {
-        auto write = cast<pypto::WriteOp>(access);
-        if (write.getOffsets().empty()) {
-          write.getOffsetsMutable().append(zero);
-        }
+    auto promoted = MemRefType::get({1}, type.getElementType(), MemRefLayoutAttrInterface{}, type.getMemorySpace());
+    arg.setType(promoted);
+    inputTypes[arg.getArgNumber()] = promoted;
+    for (Operation *user : llvm::to_vector(arg.getUsers())) {
+      auto view = cast<pypto::ReshapeOp>(user);
+      if (view.getResult().getType() == promoted) {
+        view.getResult().replaceAllUsesWith(arg);
+        view.erase();
       }
     }
   }
-  MLIRContext *ctx = funcOp.getContext();
-  SmallVector<Type> inputTypes;
-  llvm::transform(entry.getArguments(), std::back_inserter(inputTypes),
-                  [](BlockArgument arg) { return arg.getType(); });
-  funcOp.setType(FunctionType::get(ctx, inputTypes, funcOp.getFunctionType().getResults()));
+  funcOp.setType(FunctionType::get(funcOp.getContext(), inputTypes, funcOp.getResultTypes()));
 }
 
 struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorToPyptoPass> {
@@ -7084,7 +5640,7 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
     target.addDynamicallyLegalOp<pypto::AssignOp>([](pypto::AssignOp op) {
       auto dest = dyn_cast<pypto::TileType>(op.getDest().getType());
       auto value = dyn_cast<pypto::TileType>(op.getValue().getType());
-      return dest && value && dest.getShape() == value.getShape();
+      return dest && value;
     });
     target
       .addIllegalDialect<npuvector::NPUVectorDialect, vector::VectorDialect, arith::ArithDialect, math::MathDialect>();
@@ -7136,25 +5692,13 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
       return;
     }
 
-    // Promote 0-D output parameters to [1] before the slice folding: the
-    // re-addressed [0] accesses must be in place before any view folding
-    // could observe the buffer.
-    promoteZeroDimOutArgs(funcOp);
+    promoteZeroDimTransferArgs(funcOp);
 
     // Fold slice views into their memory-op consumers: the runtime derives a
     // view's strides densely from the window shape, losing the source's row
     // stride whenever the window is narrower than the source row, so slices
     // that only feed loads/stores address the base directly instead.
     foldSliceViews(funcOp);
-
-    // Sink bf16 scalar reads that only feed an spmd body through their
-    // widening casts into that body, ahead of the constants pass so index
-    // constants feeding a sunk read follow it inside and stay literals:
-    // the host emitter materializes such a read as a `bfloat16_t` C++
-    // scalar that the host compiler cannot work with, while the kernel
-    // reads it from a plain tensor input.
-    sinkBf16ReadCastsIntoSpmd(funcOp);
-    widenBf16VectorReads(funcOp);
 
     // Sink tile constants that only feed an spmd body into that body: the
     // DSL lowers `with pl.spmd(N):` into a standalone InCore function that

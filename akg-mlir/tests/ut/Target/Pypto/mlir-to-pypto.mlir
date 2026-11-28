@@ -27,8 +27,7 @@ func.func @test_elementwise(%arg0 : memref<32x32xf32>, %arg1 : memref<32x32xf32>
 func.func @test_tile_ops(%arg0 : !npuvector<8x16xf32>, %arg1 : f32, %out : memref<f32>) {
   // CHECK-LABEL: def test_tile_ops(
   // CHECK: inputs: pl.Tensor{{.*}}pl.FP32], inputs_0: pl.Scalar{{.*}}pl.FP32], inputs_1: pl.Out{{.*}}pl.FP32
-  // CHECK: [[OUT_VIEW:var_[0-9]+]] = pl.reshape(inputs_1, [1])
-  // CHECK-NEXT: [[OUT:var_[0-9]+]] = pl.reshape([[OUT_VIEW]], [1, 1])
+  // CHECK: [[OUT:var_[0-9]+]] = pl.reshape(inputs_1, [1, 1])
   // CHECK: with pl.at(level=pl.Level.CORE_GROUP):
   // Tile parameters are loaded into tiles at the entry.
   // CHECK: {{.*}} = pl.load(inputs,
@@ -61,8 +60,7 @@ func.func @test_tile_ops(%arg0 : !npuvector<8x16xf32>, %arg1 : f32, %out : memre
 func.func @test_rank1_full_reduction(%arg0 : !npuvector<3072xf32>, %out : memref<f32>) {
   // CHECK-LABEL: def test_rank1_full_reduction(
   // CHECK: inputs: pl.Tensor{{.*}}pl.FP32], inputs_0: pl.Out{{.*}}pl.FP32
-  // CHECK: [[OUT_VIEW:var_[0-9]+]] = pl.reshape(inputs_0, [1])
-  // CHECK-NEXT: [[OUT:var_[0-9]+]] = pl.reshape([[OUT_VIEW]], [1, 1])
+  // CHECK: [[OUT:var_[0-9]+]] = pl.reshape(inputs_0, [1, 1])
   // CHECK: with pl.at(level=pl.Level.CORE_GROUP):
   // Reshape the rank-1 input to a single row and reduce it on device.
   // CHECK: [[IN:var_[0-9]+]] = pl.load(inputs,
