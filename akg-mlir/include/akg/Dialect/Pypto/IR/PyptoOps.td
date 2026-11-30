@@ -357,7 +357,15 @@ def Pypto_MinimumsOp : Pypto_BinaryOp<"minimums"> {
 }
 def Pypto_AndOp : Pypto_BinaryOp<"and"> { let summary = "Elementwise or scalar bitwise and (`pl.and_`)"; }
 def Pypto_OrOp : Pypto_BinaryOp<"or"> { let summary = "Elementwise or scalar bitwise or (`pl.or_`)"; }
-def Pypto_XorOp : Pypto_BinaryOp<"xor"> { let summary = "Elementwise or scalar bitwise xor (`pl.xor`)"; }
+def Pypto_XorOp : Pypto_Op<"xor"> {
+  let summary = "Elementwise or scalar bitwise xor (`pl.xor`)";
+  // Tile XOR needs an explicit scratch tile for the underlying PTO
+  // instruction. VectorToPypto supplies this operand for every tile XOR.
+  let arguments = (ins AnyType:$lhs, AnyType:$rhs, AnyType:$scratch);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = "$lhs `,` $rhs `,` $scratch attr-dict `:` type($lhs) `,` type($rhs) `,` type($scratch) `to` type($result)";
+  let hasVerifier = 1;
+}
 def Pypto_ShlOp : Pypto_BinaryOp<"shl"> { let summary = "Elementwise or scalar left shift (`pl.shl`)"; }
 def Pypto_ShrOp : Pypto_BinaryOp<"shr"> { let summary = "Elementwise or scalar right shift (`pl.shr`)"; }
 

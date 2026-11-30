@@ -193,7 +193,8 @@ func.func @tile_binary_ops(%a : !pypto.tile<f32, [4, 8]>, %b : !pypto.tile<f32, 
   // CHECK: emitpy.call_opaque "pl.minimum"(%arg0, %arg1)
   // CHECK: emitpy.call_opaque "pl.and_"(%arg2, %arg3)
   // CHECK: emitpy.call_opaque "pl.or_"(%arg2, %arg3)
-  // CHECK: emitpy.call_opaque "pl.xor"(%arg2, %arg3)
+  // CHECK: %[[TMP:.*]] = emitpy.call_opaque "pl.create_tile"()
+  // CHECK: emitpy.call_opaque "pl.xor"(%arg2, %arg3, %[[TMP]])
   // CHECK: emitpy.call_opaque "pl.shl"(%arg2, %arg3)
   // CHECK: emitpy.call_opaque "pl.shr"(%arg2, %arg3)
 
@@ -206,7 +207,8 @@ func.func @tile_binary_ops(%a : !pypto.tile<f32, [4, 8]>, %b : !pypto.tile<f32, 
   %6 = pypto.minimum %a, %b : !pypto.tile<f32, [4, 8]>, !pypto.tile<f32, [4, 8]> to !pypto.tile<f32, [4, 8]>
   %7 = pypto.and %ia, %ib : !pypto.tile<i32, [4, 8]>, !pypto.tile<i32, [4, 8]> to !pypto.tile<i32, [4, 8]>
   %8 = pypto.or %ia, %ib : !pypto.tile<i32, [4, 8]>, !pypto.tile<i32, [4, 8]> to !pypto.tile<i32, [4, 8]>
-  %9 = pypto.xor %ia, %ib : !pypto.tile<i32, [4, 8]>, !pypto.tile<i32, [4, 8]> to !pypto.tile<i32, [4, 8]>
+  %tmp = pypto.create_tile : !pypto.tile<i32, [4, 8]>
+  %9 = pypto.xor %ia, %ib, %tmp : !pypto.tile<i32, [4, 8]>, !pypto.tile<i32, [4, 8]>, !pypto.tile<i32, [4, 8]> to !pypto.tile<i32, [4, 8]>
   %10 = pypto.shl %ia, %ib : !pypto.tile<i32, [4, 8]>, !pypto.tile<i32, [4, 8]> to !pypto.tile<i32, [4, 8]>
   %11 = pypto.shr %ia, %ib : !pypto.tile<i32, [4, 8]>, !pypto.tile<i32, [4, 8]> to !pypto.tile<i32, [4, 8]>
   return

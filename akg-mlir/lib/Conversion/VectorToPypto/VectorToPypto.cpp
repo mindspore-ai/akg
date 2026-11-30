@@ -290,10 +290,11 @@ static pypto::TileFullOp createTileFull(Location loc, Type type, StringAttr valu
 /// Creates a scratch tile (`pypto.create_tile`); convert-pypto-to-emitpy
 /// lowers it into `pl.create_tile(shape, dtype=...,
 /// target_memory=pl.MemorySpace.Vec)`.
-static Value createTmpTile(ConversionPatternRewriter &rewriter, Location loc, ArrayRef<int64_t> shape, Type elemType) {
+static Value createTmpTile(ConversionPatternRewriter &rewriter, Location loc, ArrayRef<int64_t> shape, Type elemType,
+                           ValueRange validExtents = {}) {
   assert(pyptoDtypeName(elemType) && "caller validated the element type");
   auto type = pypto::TileType::get(rewriter.getContext(), elemType, shape);
-  return rewriter.create<pypto::CreateTileOp>(loc, type, ValueRange{}).getResult();
+  return rewriter.create<pypto::CreateTileOp>(loc, type, validExtents).getResult();
 }
 
 // Share backward shape results within an allocation query, including the
@@ -760,6 +761,7 @@ static Value reshapeTileOp(ConversionPatternRewriter &rewriter, Location loc, Va
 
 static bool fuseScalarBroadcastConsumer(Operation *op, ValueRange operands, ConversionPatternRewriter &rewriter);
 static bool fuseTileBroadcastConsumer(Operation *op, ValueRange operands, ConversionPatternRewriter &rewriter);
+static std::optional<SmallVector<Value>> tileValidExtents(Value tile, unsigned depth = 0);
 
 /// Rewrites an operation into the matching pypto op, e.g.
 /// `arith.addf %a, %b` -> `pypto.add %a, %b`.
@@ -800,6 +802,65 @@ class OpToPyptoOpPattern : public OpConversionPattern<SourceOp> {
       }
     }
     rewriter.replaceOpWithNewOp<PyptoOp>(op, pyptoResultTypes(op, operands), operands);
+    return success();
+  }
+};
+
+/// Tile XOR maps to PTO's three-operand instruction. The third operand is an
+/// explicitly allocated scratch tile, which must be present before EmitPy
+/// lowers the operation because EmitPy forwards operands without allocating
+/// runtime temporaries.
+class XorToPyptoPattern : public OpConversionPattern<arith::XOrIOp> {
+ public:
+  using OpConversionPattern<arith::XOrIOp>::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(arith::XOrIOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (llvm::none_of(op->getOperands(), [](Value operand) {
+          return isa<VectorType, npuvector::NPUVectorType, pypto::TileType>(operand.getType());
+        })) {
+      return rewriter.notifyMatchFailure(op, "scalar arithmetic stays arith");
+    }
+
+    SmallVector<Value> operands(adaptor.getOperands());
+    Value tileOperand;
+    unsigned tileOperandIndex = 0;
+    for (auto [index, operand] : llvm::enumerate(operands)) {
+      if (isa<pypto::TileType>(operand.getType())) {
+        tileOperand = operand;
+        tileOperandIndex = index;
+        break;
+      }
+    }
+    if (!tileOperand) {
+      return rewriter.notifyMatchFailure(op, "XOR tile operand was not converted");
+    }
+
+    auto tileType = cast<pypto::TileType>(tileOperand.getType());
+    Type xorElementType = tileType.getElementType();
+    Type rhsType = operands[1 - tileOperandIndex].getType();
+    auto rhsTile = dyn_cast<pypto::TileType>(rhsType);
+    if (rhsTile ? rhsTile != tileType : rhsType != xorElementType)
+      return rewriter.notifyMatchFailure(op, "XOR requires matching converted tile or scalar inputs");
+    auto validExtents = tileValidExtents(tileOperand);
+    SmallVector<int64_t> scratchShape;
+    if (auto allocation = tileAllocationShape(op->getOperand(tileOperandIndex))) {
+      scratchShape = std::move(*allocation);
+    } else if (llvm::none_of(tileType.getShape(), ShapedType::isDynamic)) {
+      scratchShape.assign(tileType.getShape().begin(), tileType.getShape().end());
+    } else {
+      auto allocation = tileAllocationShape(tileOperand);
+      if (!allocation) {
+        return rewriter.notifyMatchFailure(op, "dynamic XOR tile has no static allocation bounds");
+      }
+      scratchShape = std::move(*allocation);
+    }
+    if (tileOperandIndex == 1) std::swap(operands[0], operands[1]);
+    ValueRange scratchValid = scratchShape.size() == 2 && validExtents ? ValueRange(*validExtents) : ValueRange{};
+    operands.push_back(createTmpTile(rewriter, op.getLoc(), scratchShape, xorElementType, scratchValid));
+    auto xorType = pypto::TileType::get(rewriter.getContext(), xorElementType, tileType.getShape());
+    Value xorValue = rewriter.create<pypto::XorOp>(op.getLoc(), xorType, operands);
+    rewriter.replaceOp(op, xorValue);
     return success();
   }
 };
@@ -924,7 +985,7 @@ static Type unpackedMaskType(Type maskType, MLIRContext *ctx) {
 /// `pypto.reshape` re-stamps it, while casts, selects and the elementwise
 /// algebra relay it unchanged. Nullopt means no producer spells a partial
 /// region, i.e. the tile is valid across its whole allocation.
-static std::optional<SmallVector<Value>> tileValidExtents(Value tile, unsigned depth = 0) {
+static std::optional<SmallVector<Value>> tileValidExtents(Value tile, unsigned depth) {
   Operation *def = tile.getDefiningOp();
   if (!def || depth > 16) {
     return std::nullopt;
@@ -994,6 +1055,20 @@ static Value createMaskUnpackBranch(Location loc, Type type, ArrayRef<int64_t> a
   return rewriter.create<pypto::ReshapeOp>(loc, type, full, ValueRange(extents), ValueRange(validExtents));
 }
 
+static SmallVector<Value> commonMaskOperandValidExtents(Value mask) {
+  Operation *def = mask.getDefiningOp();
+  if (!def) return {};
+  std::optional<SmallVector<Value>> region;
+  for (Value operand : def->getOperands()) {
+    if (!isa<pypto::TileType>(operand.getType())) continue;
+    auto next = tileValidExtents(operand);
+    if (!next) continue;  // A fully valid operand does not bound the region.
+    if (region && *region != *next) return {};
+    region = std::move(next);
+  }
+  return region ? std::move(*region) : SmallVector<Value>{};
+}
+
 /// Finalizes a tile comparison rewrite: `mask` is the freshly built
 /// `pypto.cmp` and `replaced` the comparison (or comparison broadcast)
 /// being rewritten, whose result uses must now read from the mask. A tile
@@ -1031,27 +1106,7 @@ static void replaceWithPackedMask(Operation *replaced, Value mask, ConversionPat
     dynamicLogical = !logical.hasStaticShape();
   }
   if (dynamicLogical) {
-    std::optional<SmallVector<Value>> region;
-    bool regionConsistent = true;
-    if (Operation *def = mask.getDefiningOp()) {
-      for (Value operand : def->getOperands()) {
-        if (!isa<pypto::TileType>(operand.getType())) {
-          continue;
-        }
-        auto next = tileValidExtents(operand);
-        if (!next) {
-          continue;  // a fully valid operand does not bound the region
-        }
-        if (region && *region != *next) {
-          regionConsistent = false;
-          break;
-        }
-        region = std::move(next);
-      }
-    }
-    if (regionConsistent && region) {
-      validExtents = std::move(*region);
-    }
+    validExtents = commonMaskOperandValidExtents(mask);
   } else if (validShape != ArrayRef<int64_t>(allocation)) {
     std::transform(validShape.begin(), validShape.end(), std::back_inserter(validExtents),
                    [&](int64_t actual) { return rewriter.create<arith::ConstantIndexOp>(loc, actual); });
@@ -1069,7 +1124,19 @@ static void replaceWithPackedMask(Operation *replaced, Value mask, ConversionPat
   }
   rewriter.replaceOp(replaced, mask);
   for (OpOperand *use : unpackUses) {
-    rewriter.modifyOpInPlace(use->getOwner(), [&]() { use->set(unpacked); });
+    rewriter.modifyOpInPlace(use->getOwner(), [&]() {
+      // The unpack branches already contain the integer encoding of a
+      // boolean splat over the same lanes. Keep the XOR as a tile operation.
+      if (auto xorOp = dyn_cast<arith::XOrIOp>(use->getOwner())) {
+        OpOperand &other = xorOp->getOpOperand(1 - use->getOperandNumber());
+        auto broadcast = other.get().getDefiningOp<npuvector::BroadcastOp>();
+        IntegerAttr literal;
+        if (broadcast && broadcast.getSource().getType().isInteger(1) &&
+            matchPattern(broadcast.getSource(), m_Constant(&literal)))
+          other.set(literal.getValue().isZero() ? zeros : ones);
+      }
+      use->set(unpacked);
+    });
   }
 }
 
@@ -5771,7 +5838,7 @@ static void populateIntArithPatterns(RewritePatternSet &patterns) {
   patterns.add<OpToPyptoOpPattern<arith::MinUIOp, pypto::MinimumOp>>(ctx);
   patterns.add<OpToPyptoOpPattern<arith::AndIOp, pypto::AndOp>>(ctx);
   patterns.add<OpToPyptoOpPattern<arith::OrIOp, pypto::OrOp>>(ctx);
-  patterns.add<OpToPyptoOpPattern<arith::XOrIOp, pypto::XorOp>>(ctx);
+  patterns.add<XorToPyptoPattern>(ctx);
   patterns.add<OpToPyptoOpPattern<arith::ShLIOp, pypto::ShlOp>>(ctx);
   patterns.add<OpToPyptoOpPattern<arith::ShRSIOp, pypto::ShrOp>>(ctx);
   patterns.add<OpToPyptoOpPattern<arith::ShRUIOp, pypto::ShrOp>>(ctx);
