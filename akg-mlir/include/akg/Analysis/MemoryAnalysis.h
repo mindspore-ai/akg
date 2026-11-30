@@ -25,6 +25,7 @@ struct PeakAnalysisInput {
   llvm::DenseMap<scf::ForOp, bool> isWholeTiledLoop;
   llvm::DenseSet<scf::ForOp> unitParallelLoops;
   bool enablePto = false;
+  bool modelPtoTileXor = false;
   bool planVecAllocations = false;
   int64_t vecUbLimitBytes = 0;
   bool enableMultibuffer = true;

@@ -154,6 +154,7 @@ struct OpRecord {
   Operation *sourceOp = nullptr;
   int64_t opTimeIndex = -1;
   SmallVector<int64_t, 1> expandedInputs;
+  unsigned ptoXorTempTiles = 0;
   bool isVirtualOp = false;
   llvm::SmallVector<int64_t> VirtualopIndexes;
   int64_t opType = -1;
@@ -2729,6 +2730,28 @@ void MemoryPeakEstimator::initReduceOps_(int64_t recIndex, int64_t bufferIndex, 
   rec.outputBufferIndex = reductionBufferInfoIndex;
 }
 
+// Tile XOR needs a distinct destination and scratch. A compare consumed by XOR
+// is unpacked with an INT32 select; a boolean splat reuses its ones/zeros tile.
+static void modelPtoXorOperands(OpRecord &rec, BufferInfo &output, ArrayRef<BufferInfo> buffers) {
+  auto op = dyn_cast<arith::XOrIOp>(rec.sourceOp);
+  if (!op || op->hasAttr(kReductionAxesStr) || positiveDimLoopIndicesPrefix(output.dimLoopIndices).empty()) return;
+  rec.ptoXorTempTiles = 1;
+  if (!op.getType().isInteger(1)) return;
+
+  llvm::SmallDenseSet<Value, 2> masks;
+  for (Value operand : op->getOperands()) {
+    if (isa_and_nonnull<arith::CmpIOp, arith::CmpFOp>(operand.getDefiningOp())) masks.insert(operand);
+  }
+  if (!masks.empty()) {
+    output.elementType = IntegerType::get(op.getContext(), 32);
+    rec.ptoXorTempTiles += masks.size() + llvm::count_if(op->getOperands(), isConstantSsaValue);
+  } else {
+    for (int64_t id : rec.inputBufferIndexes) {
+      if (buffers[id].elementType.isInteger(32)) output.elementType = buffers[id].elementType;
+    }
+  }
+}
+
 void MemoryPeakEstimator::initPerOpForGenericOp_(Operation *op) {
   Operation *enclosingFor = innermostEnclosingScfFor(op);
 
@@ -2793,6 +2816,7 @@ void MemoryPeakEstimator::initPerOpForGenericOp_(Operation *op) {
 
     InferOutputBufferShape_(outputBufferInfo, op, rec);
     outputBufferInfo.elementType = output.getType();
+    if (input_.modelPtoTileXor) modelPtoXorOperands(rec, outputBufferInfo, bufferInfoList_);
     outputBufferInfo.originalValue = output;
     outputBufferInfo.totalBufferSize = totalBitsfromBuffer(outputBufferInfo);
 
@@ -3606,7 +3630,7 @@ static bool isAllocationPreservingOp(Operation *op) {
 
 static bool keepsPtoOperandAllocation(const OpRecord &rec) {
   if (rec.sourceOp->hasAttr(kReductionAxesStr) && (!rec.isVirtualOp || rec.VirtualIndex != 0)) return false;
-  return isAllocationPreservingOp(rec.sourceOp);
+  return rec.ptoXorTempTiles || isAllocationPreservingOp(rec.sourceOp);
 }
 
 // An allocation-preserving cast inherits the element extent of its source
@@ -3840,6 +3864,11 @@ void MemoryPeakEstimator::seedVecAlignments(SmallVectorImpl<int64_t> &worklist) 
 
 void MemoryPeakEstimator::connectPaddingOperands(OpRecord &rec, SmallVectorImpl<SmallVector<int64_t>> &edges,
                                                  SmallVectorImpl<int64_t> &worklist) {
+  if (rec.ptoXorTempTiles) {
+    auto &output = bufferInfoList_[rec.outputBufferIndex];
+    setPtoDimAlignment(output, output.dimLoopIndices.size() - 1, bufferAllocationUnit(output));
+    worklist.push_back(output.Index);
+  }
   markPtoTransposePadding(rec, worklist);
   if (rec.outputBufferIndex < 0 || !rec.sourceOp) return;
   if (rec.opType == kOpTypeArithReduce)
@@ -4032,6 +4061,7 @@ void MemoryPeakEstimator::analyzeIntraOpInplace() {
   for (int64_t index : TimelineOpIndexList) {
     OpRecord &opRecord = perOpList_[index];
     Operation *op = opRecord.sourceOp;
+    if (opRecord.ptoXorTempTiles) continue;
 
     const llvm::SmallVectorImpl<int64_t> &genIndexes = opRecord.generatedBufferIndexes;
     if (genIndexes.empty()) {
@@ -4336,6 +4366,11 @@ void MemoryPeakEstimator::recordAllocationConstraints(const OpRecord &rec,
     if (!isa<arith::CmpFOp>(op)) literalNeedsTile[id] |= !(scalarSelect || scalarBinary);
   }
   if (rec.outputBufferIndex < 0 || rec.isVirtualOp) return;
+  if (rec.ptoXorTempTiles) {
+    auto &dst = allocationPlan_.root({rec.outputBufferIndex, false});
+    for (int64_t input : rec.inputBufferIndexes) dst.forbiddenAliases.emplace_back(input, false);
+    return;
+  }
   Value operand;
   if (scalarSelect) {
     if (rec.opTimeIndex < 0) return;
@@ -4363,12 +4398,13 @@ void MemoryPeakEstimator::recordOpScratch(const OpRecord &rec) {
     recordRowReductionBuffers(rec, loop);
     return;
   }
+  ArrayRef<int64_t> scratch = rec.extraBufferSizes;
   if (rec.opType != kOpTypeMemRefStore && !rec.expandedInputs.empty()) {
     // The physical zero and expanded tile below replace the inline-HIVM
     // broadcast scratch that was attached to this arithmetic consumer.
-    return;
+    scratch = scratch.take_back(rec.ptoXorTempTiles);
   }
-  for (int64_t bits : rec.extraBufferSizes) {
+  for (int64_t bits : scratch) {
     if (bits > 0) {
       allocationPlan_.buffers.push_back({bits, allocationTime(time, -1), allocationTime(time, 1)});
     }
@@ -4426,6 +4462,10 @@ void MemoryPeakEstimator::run(PeakAnalysisResult &out) {
   const int64_t lastTime = buildBufferTimeline();
   modelOperationBuffers();
   modelStoreAndBroadcastBuffers();
+  for (OpRecord &rec : perOpList_) {
+    if (rec.ptoXorTempTiles)
+      rec.extraBufferSizes.append(rec.ptoXorTempTiles, bufferInfoList_[rec.outputBufferIndex].totalBufferSize);
+  }
   invalidateFullyInlinedBrcCstBuffers_();
   computeBufferLifetimes(lastTime);
   out.hasVecAllocations = !rowReductions_.empty() || !broadcastExpansions_.empty();
