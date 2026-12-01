@@ -404,7 +404,8 @@ def EmitPy_ForOp : EmitPy_Op<"for", [SingleBlock, NoTerminator]> {
     body block argument is the induction variable. Loop-carried values are
     not represented. The PyPTO emitter prints it as
     `for <induction> in pl.range(<lower>, <upper>, <step>)`, or `pl.parallel`
-    when the `parallel` attribute is present.
+    when the `parallel` attribute is present, or `pl.pipeline(..., stage=N)`
+    when a pipeline stage count is present.
 
     Example (mirrors `scf.for`'s spelling; the induction variable is bound
     inline instead of through an explicit `^bb0` header):
@@ -416,7 +417,8 @@ def EmitPy_ForOp : EmitPy_Op<"for", [SingleBlock, NoTerminator]> {
     ```
   }];
 
-  let arguments = (ins AnyType:$lower_bound, AnyType:$upper_bound, AnyType:$step, OptionalAttr<UnitAttr>:$parallel);
+  let arguments = (ins AnyType:$lower_bound, AnyType:$upper_bound, AnyType:$step, OptionalAttr<UnitAttr>:$parallel,
+                       OptionalAttr<ConfinedAttr<I64Attr, [IntPositive]>>:$stage);
 
   let regions = (region SizedRegion<1>:$body);
 

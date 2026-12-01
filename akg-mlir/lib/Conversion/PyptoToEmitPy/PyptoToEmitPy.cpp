@@ -23,6 +23,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <type_traits>
 
 #include "akg/Dialect/EmitPy/IR/EmitPyOps.h"
 #include "akg/Dialect/EmitPy/IR/EmitPyTypes.h"
@@ -468,7 +469,7 @@ class MatmulEmitter {
 
   emitpy::ForOp loop(int64_t lower, int64_t upper, bool parallel = false) {
     auto result = rewriter.create<emitpy::ForOp>(loc, integer(lower), integer(upper), integer(kTile),
-                                                 parallel ? rewriter.getUnitAttr() : UnitAttr());
+                                                 parallel ? rewriter.getUnitAttr() : UnitAttr(), IntegerAttr());
     rewriter.createBlock(&result.getBody(), {}, {rewriter.getIndexType()}, {loc});
     return result;
   }
@@ -823,14 +824,19 @@ class LocalAssignOpPattern : public OpConversionPattern<pypto::AssignOp> {
   }
 };
 
-class RangeOpPattern : public OpConversionPattern<pypto::RangeOp> {
+template <typename LoopOp>
+class CountedLoopPattern : public OpConversionPattern<LoopOp> {
  public:
-  using OpConversionPattern<pypto::RangeOp>::OpConversionPattern;
+  using OpConversionPattern<LoopOp>::OpConversionPattern;
 
-  LogicalResult matchAndRewrite(pypto::RangeOp op, OpAdaptor adaptor,
+  LogicalResult matchAndRewrite(LoopOp op, typename LoopOp::Adaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const override {
+    IntegerAttr stage;
+    if constexpr (std::is_same_v<LoopOp, pypto::PipelineOp>) {
+      stage = op.getStageAttr();
+    }
     auto loop = rewriter.create<emitpy::ForOp>(op.getLoc(), adaptor.getLowerBound(), adaptor.getUpperBound(),
-                                               adaptor.getStep(), UnitAttr());
+                                               adaptor.getStep(), UnitAttr(), stage);
     rewriter.inlineRegionBefore(op.getBody(), loop.getBody(), loop.getBody().end());
     rewriter.replaceOp(op, loop);
     return success();
@@ -1913,8 +1919,8 @@ struct ConvertPyptoToEmitPyPass : impl::ConvertPyptoToEmitPyBase<ConvertPyptoToE
                  ReshapeOpPattern, TransposeOpPattern, ReinterpretViewOpPattern, CastOpPattern, CmpOpPattern,
                  ReductionOpPattern, ReadOpPattern, WriteOpPattern, LoadOpPattern, StoreOpPattern, MatmulOpPattern>(
       typeConverter, patterns.getContext());
-    patterns.add<LocalAssignOpPattern, IndexConstantOpPattern, SpmdOpPattern, RangeOpPattern>(typeConverter,
-                                                                                         patterns.getContext());
+    patterns.add<LocalAssignOpPattern, IndexConstantOpPattern, SpmdOpPattern, CountedLoopPattern<pypto::RangeOp>,
+                 CountedLoopPattern<pypto::PipelineOp>>(typeConverter, patterns.getContext());
     // Scalar comparisons kept by stage one lower onto the eq/ne/lt/le/gt/ge
     // pseudo-callees (`pl.cmp` has no scalar overload).
     patterns.add<ArithCmpPattern<arith::CmpIOp>, ArithCmpPattern<arith::CmpFOp>>(typeConverter, patterns.getContext());

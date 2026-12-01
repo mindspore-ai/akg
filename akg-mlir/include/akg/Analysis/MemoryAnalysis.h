@@ -25,6 +25,7 @@ struct PeakAnalysisInput {
   llvm::DenseMap<scf::ForOp, bool> isReduceXorAllVectorizeLoop;
   llvm::DenseMap<scf::ForOp, bool> isWholeTiledLoop;
   llvm::DenseSet<scf::ForOp> unitParallelLoops;
+  scf::ForOp taskPipelineRoot;
   bool enablePto = false;
   bool modelPtoTileXor = false;
   bool planVecAllocations = false;

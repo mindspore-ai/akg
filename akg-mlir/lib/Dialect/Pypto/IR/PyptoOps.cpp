@@ -543,13 +543,18 @@ void SpmdOp::print(OpAsmPrinter &p) {
   p.printOptionalAttrDict((*this)->getAttrs(), {"core_num"});
 }
 
-LogicalResult RangeOp::verify() {
-  Block &body = getBody().front();
+template <typename LoopOp>
+static LogicalResult verifyLoopInductionVariable(LoopOp op) {
+  Block &body = op.getBody().front();
   if (body.getNumArguments() != 1 || !isa<IndexType>(body.getArgument(0).getType())) {
-    return emitOpError() << "expects exactly one index-typed induction variable";
+    return op.emitOpError() << "expects exactly one index-typed induction variable";
   }
   return success();
 }
+
+LogicalResult RangeOp::verify() { return verifyLoopInductionVariable(*this); }
+
+LogicalResult PipelineOp::verify() { return verifyLoopInductionVariable(*this); }
 
 ParseResult RangeOp::parse(OpAsmParser &parser, OperationState &result) {
   // pypto.range %i = %lb to %ub step %step { ... }

@@ -132,6 +132,7 @@ struct VecAllocation {
   AllocationTime definition{}, lastUse{};
   SmallVector<AllocationId, 2> forbiddenAliases;
   AllocationId id{-1, false};
+  unsigned stage = 0;  // 0 is shared, 1 and 2 are task-local instances.
 };
 
 struct VecAllocationPlan {
@@ -815,6 +816,7 @@ class MemoryPeakEstimator {
   }
   int64_t loopExitTime(scf::ForOp loop) const { return perOpList_[perOpIndexMap_.lookup(loop)].opTimeIndex; }
   int64_t planVecAllocations();
+  void expandTaskPipelineAllocations();
   void recordVecBuffer(const BufferInfo &info);
   void computeBufferLifetimes(int64_t lastOpTime);
   bool usesScalarSelect(const OpRecord &rec) const;
@@ -4181,6 +4183,7 @@ void MemoryPeakEstimator::analyzeInterOpInplace() {
 }
 
 static bool canShareAllocation(const VecAllocation &a, const VecAllocation &b) {
+  if (a.stage && b.stage && a.stage != b.stage) return false;
   return (a.lastUse <= b.definition || b.lastUse <= a.definition) && !llvm::is_contained(a.forbiddenAliases, b.id) &&
          !llvm::is_contained(b.forbiddenAliases, a.id);
 }
@@ -4418,6 +4421,39 @@ void MemoryPeakEstimator::recordOpScratch(const OpRecord &rec) {
   }
 }
 
+void MemoryPeakEstimator::expandTaskPipelineAllocations() {
+  auto root = input_.taskPipelineRoot;
+  const auto entry = allocationTime(loopEntries_.lookup(root));
+  const auto exit = loopExitTime(root);
+  auto &buffers = allocationPlan_.buffers;
+  const size_t count = buffers.size();
+  for (size_t i = 0; i < count; ++i) {
+    auto &buffer = buffers[i];
+    if (buffer.definition < entry || buffer.definition[0] > exit) continue;
+    // Independent DMA reads can issue before the stage's compute. Keep
+    // dependencies in retained inner loops scoped to their enclosing loop.
+    auto index = buffer.id.first;
+    if (index >= 0 && static_cast<size_t>(index) < bufferInfoList_.size()) {
+      auto value = bufferInfoList_[index].originalValue;
+      auto load = value ? value.getDefiningOp<memref::LoadOp>() : memref::LoadOp{};
+      if (load) {
+        auto earliest = entry;
+        for (auto loop = load->getParentOfType<scf::ForOp>(); loop && loop != root;
+             loop = loop->getParentOfType<scf::ForOp>()) {
+          if (!retainsLoop(loop)) continue;
+          earliest = allocationTime(loopEntries_.lookup(loop));
+          break;
+        }
+        buffer.definition = std::min(buffer.definition, earliest);
+      }
+    }
+    buffer.stage = 1;
+    auto clone = buffer;
+    clone.stage = 2;
+    buffers.push_back(std::move(clone));
+  }
+}
+
 int64_t MemoryPeakEstimator::planVecAllocations() {
   auto &allocations = allocationPlan_.buffers;
   // Compare uses do not materialize a literal. Other uses agree on scalar fusion or require a tile.
@@ -4444,6 +4480,7 @@ int64_t MemoryPeakEstimator::planVecAllocations() {
     }
   }
   llvm::erase_if(allocations, [](const VecAllocation &a) { return !a.bits; });
+  if (input_.taskPipelineRoot) expandTaskPipelineAllocations();
   return computeVecAllocationFootprint(allocations, input_.vecUbLimitBytes);
 }
 
@@ -4475,7 +4512,7 @@ void MemoryPeakEstimator::run(PeakAnalysisResult &out) {
   }
   invalidateFullyInlinedBrcCstBuffers_();
   computeBufferLifetimes(lastTime);
-  out.hasVecAllocations = !rowReductions_.empty() || !broadcastExpansions_.empty();
+  out.hasVecAllocations = input_.taskPipelineRoot || !rowReductions_.empty() || !broadcastExpansions_.empty();
   if (out.hasVecAllocations) {
     out.PeakBits = planVecAllocations();
   } else {

@@ -2342,7 +2342,8 @@ static void collectUnitParallelLoops(const NpuBandContext &ctx, ArrayRef<unsigne
   }
   if (loops.size() == ctx.axes.size()) {
     SmallVector<scf::ForOp, kSmallVectorSizeSix> unitParallelLoops;
-    collectStaticUnitParallelLoops(ctx.func, loops, outerTiles, unitParallelLoops);
+    auto dispatch = collectStaticParallelDispatch(ctx.func, loops, outerTiles, unitParallelLoops);
+    if (input.enablePto && input.enableMultibuffer) input.taskPipelineRoot = dispatch;
     input.unitParallelLoops.insert(unitParallelLoops.begin(), unitParallelLoops.end());
   }
 }
@@ -4320,7 +4321,7 @@ bool fitBandToVecUbLimit(const NpuBandContext &ctx, BandTilePlan &plan) {
     return true;
   }
   const auto peak = computeVectorPeakReserve(ctx, tiles, plan.outerTiles);
-  if (!peak.valid || peak.PeakBits <= capacityBits) {
+  if (peak.valid && peak.PeakBits <= capacityBits) {
     return true;
   }
   return shrinkVectorTile(ctx, plan, tiles, *vectorAxis);

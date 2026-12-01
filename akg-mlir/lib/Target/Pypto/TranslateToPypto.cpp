@@ -1564,7 +1564,11 @@ static LogicalResult printOperation(PythonEmitter &emitter, ForOp forOp) {
   // opened for the body: a Python loop body does not introduce one (mirrors
   // emitpy.while).
   std::string name = emitter.getOrCreateName(body.getArgument(0), "loop_var").str();
-  os << "for " << name << (forOp.getParallel() ? " in pl.parallel(" : " in pl.range(");
+  StringRef iterator = forOp.getParallel() ? "pl.parallel" : "pl.range";
+  if (forOp.getStageAttr()) {
+    iterator = "pl.pipeline";
+  }
+  os << "for " << name << " in " << iterator << "(";
   if (failed(emitter.emitOperand(forOp.getLowerBound(), ""))) {
     return failure();
   }
@@ -1575,6 +1579,9 @@ static LogicalResult printOperation(PythonEmitter &emitter, ForOp forOp) {
   os << ", ";
   if (failed(emitter.emitOperand(forOp.getStep(), ""))) {
     return failure();
+  }
+  if (auto stage = forOp.getStageAttr()) {
+    os << ", stage=" << stage.getInt();
   }
   os << "):\n";
   os.indent();

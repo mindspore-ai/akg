@@ -673,4 +673,13 @@ def Pypto_RangeOp : Pypto_Op<"range", [SingleBlock, NoTerminator]> {
   let hasVerifier = 1;
 }
 
+def Pypto_PipelineOp : Pypto_Op<"pipeline", [SingleBlock, NoTerminator]> {
+  let summary = "Software-pipelined per-core loop with a static stage count";
+  let arguments = (ins Index:$lower_bound, Index:$upper_bound, Index:$step,
+                       ConfinedAttr<I64Attr, [IntPositive]>:$stage);
+  let regions = (region SizedRegion<1>:$body);
+  let assemblyFormat = "$lower_bound `to` $upper_bound `step` $step $body attr-dict";
+  let hasVerifier = 1;
+}
+
 #endif // AKG_DIALECT_PYPTO_IR_PYPTOOPS_TD
