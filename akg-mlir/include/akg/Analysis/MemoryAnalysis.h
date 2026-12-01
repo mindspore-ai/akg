@@ -21,6 +21,7 @@ namespace mlir {
 struct PeakAnalysisInput {
   func::FuncOp func;
   llvm::DenseMap<scf::ForOp, int64_t> tileUpperBoundPerLoop;
+  llvm::DenseMap<scf::ForOp, int64_t> outerTileSizePerLoop;
   llvm::DenseMap<scf::ForOp, bool> isReduceXorAllVectorizeLoop;
   llvm::DenseMap<scf::ForOp, bool> isWholeTiledLoop;
   llvm::DenseSet<scf::ForOp> unitParallelLoops;
