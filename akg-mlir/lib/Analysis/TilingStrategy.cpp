@@ -2352,6 +2352,7 @@ PeakAnalysisResult computeVectorPeakReserve(const NpuBandContext &ctx, ArrayRef<
   PeakAnalysisInput input;
   input.func = ctx.func;
   input.enablePto = ctx.enablePto;
+  input.modelPtoTileXor = ctx.useVecAllocationModel;
   input.vecUbLimitBytes = ctx.vecUbLimitBytes;
   input.planVecAllocations = ctx.useVecAllocationModel && !ctx.hasDynamicAxis &&
                              (!outerTiles.empty() || (ctx.axes.size() == 1 && ctx.lastAxisIsReduction));
