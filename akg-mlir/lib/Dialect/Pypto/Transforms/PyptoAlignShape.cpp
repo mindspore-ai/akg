@@ -717,6 +717,14 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
            });
   }
 
+  static bool isXorScratch(Value value) {
+    auto create = value.getDefiningOp<pypto::CreateTileOp>();
+    return create && llvm::any_of(value.getUsers(), [&](Operation *user) {
+             auto xorOp = dyn_cast<pypto::XorOp>(user);
+             return xorOp && xorOp.getScratch() == value;
+           });
+  }
+
   void isolateAccumulatorInitializers() {
     SmallVector<pypto::AssignOp> assignments;
     getOperation().walk([&](pypto::AssignOp assign) {
@@ -750,7 +758,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     }
     for (Operation *op : ops) {
       if (!isa<pypto::LoadOp, pypto::TileFullOp, pypto::CastOp>(op) &&
-          !(isa<pypto::CreateTileOp>(op) && isAccumulatorSlot(op->getResult(0))))
+          !(isa<pypto::CreateTileOp>(op) && (isAccumulatorSlot(op->getResult(0)) || isXorScratch(op->getResult(0)))))
         continue;
       Value value = op->getResult(0);
       if (!axes.count(value) || axes[value].empty()) continue;
@@ -1003,6 +1011,9 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       if (kept.empty()) kept = constants(type.getShape());
       load.getPaddedShapesMutable().assign(constants(shape));
       load.getValidExtentsMutable().assign(kept);
+    } else if (isXorScratch(result) && type.getRank() == 2) {
+      auto scratch = cast<pypto::CreateTileOp>(op);
+      if (scratch.getValidExtents().empty()) scratch.getValidExtentsMutable().assign(constants(type.getShape()));
     } else if (auto full = dyn_cast<pypto::TileFullOp>(op)) {
       rewriteFullAllocation(full, type, shape, builder, constants);
     } else if (auto slice = dyn_cast<pypto::SliceOp>(op)) {
@@ -1052,7 +1063,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
         return op->emitError("shape alignment requires static allocation bounds");
       if (!isSameShapeOp(op) &&
           !isa<pypto::LoadOp, pypto::TileFullOp, pypto::ReshapeOp, pypto::TransposeOp, pypto::SliceOp>(op) &&
-          !isAccumulatorSlot(result) && !op->getName().getStringRef().contains("_expand_") &&
+          !isAccumulatorSlot(result) && !isXorScratch(result) && !op->getName().getStringRef().contains("_expand_") &&
           !llvm::is_contained(rowReductions, dyn_cast<pypto::ReductionOp>(op)))
         return op->emitError("shape alignment reached an unsupported producer");
       if (failed(checkReshapeUsers(result, type.getShape()))) return failure();
