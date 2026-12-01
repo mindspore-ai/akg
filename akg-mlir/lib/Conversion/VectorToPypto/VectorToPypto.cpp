@@ -2275,9 +2275,8 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
       loc, pyptoExtentType(pyptoType(shapedResult.clone(carrierFlatShape)), ValueRange(carrierFlatBounds)),
       rewriter.getStringAttr(zero), mapped(rewriter, ValueRange(carrierFlatBounds)), rewriter)
       .getResult();
-  Value expanded =
-    rewriter.create<pypto::RowExpandAddOp>(loc, pyptoType(shapedResult.clone(carrierFlatShape)), carrier, vecFlat)
-      .getResult();
+  auto carrierType = carrier.getType();
+  Value expanded = rewriter.create<pypto::RowExpandAddOp>(loc, carrierType, carrier, vecFlat).getResult();
   SmallVector<Value> resultExtents;
   SmallVector<Value> resultValid;
   if (!dynamicRows && !dynamicCols) {
@@ -2313,8 +2312,15 @@ static Value liftDroppedAxis(ShapedType shapedResult, Location loc, StringRef ze
     if (!bounds.empty()) {
       std::swap(bounds[a], bounds[b]);
     }
-    value = rewriter.create<pypto::TransposeOp>(loc, pyptoType(shapedResult.clone(shape)), mapped(rewriter, value),
-                                                static_cast<uint64_t>(a), static_cast<uint64_t>(b));
+    Value mappedValue = mapped(rewriter, value);
+    Type transposeType = pyptoType(shapedResult.clone(shape));
+    if (auto tile = dyn_cast<pypto::TileType>(mappedValue.getType())) {
+      SmallVector<int64_t> allocation(tile.getShape());
+      std::swap(allocation[a], allocation[b]);
+      transposeType = pyptoType(shapedResult.clone(shape), allocation);
+    }
+    value = rewriter.create<pypto::TransposeOp>(loc, transposeType, mappedValue, static_cast<uint64_t>(a),
+                                                static_cast<uint64_t>(b));
   };
   if (rank == 2) {
     // A rank-2 working shape already meets the expand family's vector
@@ -2329,9 +2335,8 @@ static Value liftDroppedAxis(ShapedType shapedResult, Location loc, StringRef ze
         .getResult();
     Value expanded =
       dropped + 1 == rank
-        ? rewriter.create<pypto::RowExpandAddOp>(loc, pyptoType(expandType), carrier, mapped(rewriter, cur)).getResult()
-        : rewriter.create<pypto::ColExpandAddOp>(loc, pyptoType(expandType), carrier, mapped(rewriter, cur))
-            .getResult();
+        ? rewriter.create<pypto::RowExpandAddOp>(loc, carrier.getType(), carrier, mapped(rewriter, cur)).getResult()
+        : rewriter.create<pypto::ColExpandAddOp>(loc, carrier.getType(), carrier, mapped(rewriter, cur)).getResult();
     if (expandType != shapedResult.clone(targetShape)) {
       expanded = rewriter.create<pypto::ReinterpretViewOp>(loc, pyptoType(shapedResult.clone(targetShape)), expanded)
                    .getResult();
@@ -3907,6 +3912,11 @@ class TransposePattern : public OpConversionPattern<TransposeOp> {
     if (isa<npuvector::NPUVectorType>(op->getResult(0).getType())) {
       auto source = cast<ShapedType>(adaptor.getVector().getType());
       SmallVector<int64_t> shape(source.getShape());
+      if (auto allocation = tileAllocationShape(adaptor.getVector());
+          allocation && allocation->size() == shape.size() &&
+          llvm::none_of(*allocation, ShapedType::isDynamic)) {
+        shape = std::move(*allocation);
+      }
       std::swap(shape[swap->first], shape[swap->second]);
       resultType = pyptoType(resultType, shape);
     }
