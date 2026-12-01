@@ -2372,6 +2372,9 @@ PeakAnalysisResult computeVectorPeakReserve(const NpuBandContext &ctx, ArrayRef<
       tile = alignUpInt64(tile, alignUnit);
     }
     setTileUpperBoundForLoop(input, forOp, tile);
+    if (input.planVecAllocations && idx < outerTiles.size()) {
+      input.outerTileSizePerLoop[forOp] = outerTiles[idx];
+    }
     input.isReduceXorAllVectorizeLoop[forOp] = false;
     input.isWholeTiledLoop[forOp] = (tile >= extent);
   }

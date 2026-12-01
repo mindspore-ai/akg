@@ -681,13 +681,19 @@ struct LoopTileBounds {
   bool coversWholeLoop() const { return width > 1 && mainIterations == 1 && !tail; }
 };
 
-static LoopTileBounds computeLoopTile(scf::ForOp loop, int64_t width) {
+static LoopTileBounds computeLoopTile(scf::ForOp loop, int64_t width, int64_t outerWidth = 0) {
   auto lower = getConstantIntValue(loop.getLowerBound());
   auto upper = getConstantIntValue(loop.getUpperBound());
   auto step = getConstantIntValue(loop.getStep());
   if (!lower || !upper || !step || *step <= 0 || *upper <= *lower || width <= 1) return {width, -1, 0};
   int64_t count = akg::ceilDivInt64(*upper - *lower, *step);
-  return {width, count / width, count > width ? count % width : 0};
+  int64_t tail = count > width ? count % width : 0;
+  if (outerWidth > 0 && outerWidth < count) {
+    // Inner tiles restart at each outer block. Size the tail allocation for
+    // both a full outer block and the final, possibly shorter, outer block.
+    tail = std::max(outerWidth % width, (count % outerWidth) % width);
+  }
+  return {width, count / width, tail};
 }
 
 class MemoryPeakEstimator {
@@ -3672,7 +3678,8 @@ static int64_t getValueAlignment(Value value, llvm::DenseMap<Value, int64_t> &al
 
 LoopTileBounds MemoryPeakEstimator::getLoopTile(scf::ForOp loop) const {
   auto axis = forOpToIndex_.lookup(loop);
-  return computeLoopTile(loop, DimLoopIndexToBound(axis, orderedForOps_, input_.tileUpperBoundPerLoop));
+  return computeLoopTile(loop, DimLoopIndexToBound(axis, orderedForOps_, input_.tileUpperBoundPerLoop),
+                         input_.outerTileSizePerLoop.lookup(loop));
 }
 
 scf::ForOp MemoryPeakEstimator::findEnclosingAxisLoop(Operation *op, int64_t axis, scf::ForOp fallback) const {
