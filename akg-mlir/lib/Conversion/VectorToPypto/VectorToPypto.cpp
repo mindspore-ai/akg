@@ -1007,11 +1007,11 @@ static std::optional<SmallVector<Value>> tileValidExtents(Value tile, unsigned d
     if (result.getRank() == source.getRank()) {
       return tileValidExtents(reshape.getSource(), depth + 1);
     }
-    if (result.getRank() == 1 && source.getRank() == 2 && source.getDimSize(0) == 1 &&
-        source.getDimSize(1) == result.getDimSize(0)) {
+    if (source.getRank() == result.getRank() + 1 && source.getDimSize(0) == 1 &&
+        source.getShape().drop_front() == result.getShape()) {
       auto window = tileValidExtents(reshape.getSource(), depth + 1);
-      if (window && window->size() == 2 && constIndexValue(window->front()) == 1)
-        return SmallVector<Value>{window->back()};
+      if (window && window->size() == source.getShape().size() && constIndexValue(window->front()) == 1)
+        return SmallVector<Value>(window->begin() + 1, window->end());
     }
     return std::nullopt;
   }
@@ -1023,7 +1023,8 @@ static std::optional<SmallVector<Value>> tileValidExtents(Value tile, unsigned d
   if (isa<pypto::AddOp, pypto::SubOp, pypto::MulOp, pypto::DivOp, pypto::FmodOp, pypto::MaximumOp, pypto::MinimumOp,
           pypto::MaximumsOp, pypto::MinimumsOp, pypto::AndOp, pypto::OrOp, pypto::XorOp, pypto::ShlOp, pypto::ShrOp,
           pypto::AbsOp, pypto::ExpOp, pypto::LogOp, pypto::SqrtOp, pypto::RsqrtOp, pypto::RecipOp, pypto::NegOp,
-          pypto::SinOp, pypto::CosOp, pypto::CastOp>(def)) {
+          pypto::SinOp, pypto::CosOp, pypto::CastOp, pypto::RowExpandAddOp, pypto::RowExpandSubOp,
+          pypto::RowExpandMulOp, pypto::RowExpandDivOp>(def)) {
     for (Value operand : def->getOperands()) {
       if (isa<pypto::TileType>(operand.getType())) {
         return tileValidExtents(operand, depth + 1);
