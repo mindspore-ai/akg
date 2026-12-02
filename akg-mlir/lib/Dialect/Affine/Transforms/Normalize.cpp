@@ -747,6 +747,21 @@ struct NormalizePowfOp : public OpRewritePattern<math::PowFOp> {
   }
 };
 
+struct NormalizeFpowiOp : public OpRewritePattern<math::FPowIOp> {
+  using OpRewritePattern<math::FPowIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(math::FPowIOp op, PatternRewriter &rewriter) const override {
+    auto fTy = dyn_cast<FloatType>(op.getType());
+    if (!fTy) {
+      return failure();
+    }
+
+    Value exponent = rewriter.createOrFold<arith::SIToFPOp>(op.getLoc(), fTy, op.getRhs());
+    rewriter.replaceOpWithNewOp<math::PowFOp>(op, op.getLhs(), exponent);
+    return success();
+  }
+};
+
 // rsqrt(x) = 1 / sqrt(x)
 struct NormalizeRSqrtOp : public OpRewritePattern<math::RsqrtOp> {
   using OpRewritePattern<math::RsqrtOp>::OpRewritePattern;
@@ -774,6 +789,7 @@ struct NormalizeRSqrtOp : public OpRewritePattern<math::RsqrtOp> {
 
 void populateNormalizeMathPatterns(RewritePatternSet &patterns, bool expandRsqrt) {
   patterns.add<NormalizePowfOp>(patterns.getContext());
+  patterns.add<NormalizeFpowiOp>(patterns.getContext());
   patterns.add<NormalizeSinOp>(patterns.getContext());
   patterns.add<NormalizeCosOp>(patterns.getContext());
   patterns.add<NormalizeTanhOp>(patterns.getContext());
