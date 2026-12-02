@@ -25,9 +25,12 @@ __all__ = [
     "ascend_compile",
     "benchmark_launch",
     "dump_ascend_meta_data",
+    "clear_pypto_runtime_cache",
 ]
 
 import os
+import atexit
+import threading
 import sys
 import re
 import hashlib
@@ -143,8 +146,52 @@ def _pack_pypto_host_arguments(kernel_name, parameters, arguments, host_tensor_i
     return packed
 
 
+_PYPTO_RUNTIMES = threading.local()
+
+
+class _PyptoRuntime:
+    """One thread/device/stream runtime, shared by its compiled kernels."""
+    def __init__(self, device, binaries):
+        # Keep optional runtime dependencies lazy, as in _load_pypto_launch.
+        # pylint: disable=import-outside-toplevel
+        from simpler.task_interface import _ChipWorker, _initialize_chip_runtime
+
+        self.device, self.pid = device, os.getpid()
+        self.handles = {}
+        self.worker = _ChipWorker()
+        try:
+            _initialize_chip_runtime(self.worker, device, binaries, borrowed_context_generation=1)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.worker is not None:
+            import torch_npu  # pylint: disable=import-outside-toplevel
+
+            with torch_npu.npu.device(self.device):
+                self.worker.finalize()
+            self.worker = None
+            self.handles.clear()
+
+    def __del__(self):
+        try:
+            if self.pid == os.getpid():
+                self.close()
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass  # Explicit cleanup reports errors; destructor cleanup is best effort.
+
+
+def clear_pypto_runtime_cache():
+    """Release this thread's runtimes before resetting its NPU/context."""
+    entries = getattr(_PYPTO_RUNTIMES, "entries", {})
+    for key in list(entries):
+        entries[key].close()
+        del entries[key]
+
+
 def _load_pypto_launch(kernel_name, output_dir, num_outputs=None, simulator=False, **_options):
-    """Load a PyPTO kernel and return its simulator or device launcher."""
+    """Load PyPTO kernels; device workers persist until clear_pypto_runtime_cache()."""
     # Keep optional PyPTO dependencies out of the binary backend's import path.
     # pylint: disable=import-outside-toplevel
     from pypto.ir.compiled_artifact import CompiledArtifact
@@ -162,8 +209,7 @@ def _load_pypto_launch(kernel_name, output_dir, num_outputs=None, simulator=Fals
     from pypto.jit._artifact_manifest import BuildKind
     from pypto.runtime._prebuilt import load_prebuilt
     from simpler.buffer import AddressSpace, TensorTransfer
-    from simpler.task_interface import (CallConfig, ChipStorageTaskArgs, ChipTensor, ChipWorker, _ChipWorker,
-                                       _initialize_chip_runtime, scalar_to_uint64)
+    from simpler.task_interface import CallConfig, ChipStorageTaskArgs, ChipTensor, ChipWorker, scalar_to_uint64
     from simpler_setup.runtime_builder import RuntimeBuilder
 
     artifact.execution_capabilities.require(ArtifactExecutionMode.KERNEL)
@@ -177,6 +223,9 @@ def _load_pypto_launch(kernel_name, output_dir, num_outputs=None, simulator=Fals
     binaries = RuntimeBuilder(platform).get_binaries(runtime_name)
     config = CallConfig()
     config.aicpu_thread_num = runtime_config.get("aicpu_thread_num", 0)
+    runtime_key = (platform, runtime_name, tuple(str(getattr(binaries, name, None)) for name in (
+        "host_path", "aicpu_path", "aicore_path", "dispatcher_path",
+        "sim_context_path", "sdma_warmup_path")))
 
     def launch(*args, stream=None, device_id=None):
         nonlocal signature
@@ -206,27 +255,38 @@ def _load_pypto_launch(kernel_name, output_dir, num_outputs=None, simulator=Fals
             raise ValueError("PyPTO device tensor launch requires a device stream")
         caller_stream = int(stream)
         frame = signature.describe_call(args)
-        worker = _ChipWorker()
+        packed = ChipStorageTaskArgs()
+        for argument in frame.tensors:
+            tensor = argument.tensor
+            shape = tuple(tensor.shape)
+            if not 1 <= len(shape) <= 5:
+                shape = (tensor.numel(),)
+            packed.add_tensor(ChipTensor.make(tensor.data_ptr(), shape,
+                                             torch_dtype_to_datatype(tensor.dtype),
+                                             address_space=AddressSpace.DEVICE), transfer=TensorTransfer.NONE)
+        for scalar in frame.scalars:
+            packed.add_scalar(scalar_to_uint64(_DATATYPE_TO_CTYPE[str(scalar.dtype)](scalar.value)))
+        if not hasattr(_PYPTO_RUNTIMES, "entries"):
+            _PYPTO_RUNTIMES.entries = {}
+            atexit.register(clear_pypto_runtime_cache)  # After TorchNPU initialization.
+        entries = _PYPTO_RUNTIMES.entries
+        key = (runtime_key, frame.device_index, caller_stream)
+        if key not in entries:
+            entries[key] = _PyptoRuntime(frame.device_index, binaries)
+        runtime = entries[key]
+        if runtime.pid != os.getpid():
+            raise RuntimeError("Cannot reuse a PyPTO runtime after fork; use spawn/exec")
         try:
-            _initialize_chip_runtime(worker, frame.device_index, binaries, borrowed_context_generation=1)
-            handle = worker.register_callable(chip_callable)
-            packed = ChipStorageTaskArgs()
-            for argument in frame.tensors:
-                tensor = argument.tensor
-                shape = tuple(tensor.shape)
-                if not 1 <= len(shape) <= 5:
-                    shape = (tensor.numel(),)
-                packed.add_tensor(ChipTensor.make(tensor.data_ptr(), shape,
-                                                 torch_dtype_to_datatype(tensor.dtype),
-                                                 address_space=AddressSpace.DEVICE), transfer=TensorTransfer.NONE)
-            for scalar in frame.scalars:
-                packed.add_scalar(scalar_to_uint64(_DATATYPE_TO_CTYPE[str(scalar.dtype)](scalar.value)))
-            # Wait while args still own the borrowed NPU storage.
-            run = worker._submit_chip_run_direct(  # pylint: disable=protected-access
+            # Retain the callable as well as its handle to prevent object-ID reuse.
+            if id(chip_callable) not in runtime.handles:
+                runtime.handles[id(chip_callable)] = (chip_callable, runtime.worker.register_callable(chip_callable))
+            handle = runtime.handles[id(chip_callable)][1]
+            run = runtime.worker._submit_chip_run_direct(  # pylint: disable=protected-access
                 handle, packed, config, caller_stream=caller_stream)
             run.wait()
-        finally:
-            worker.finalize()
+        except BaseException:
+            entries.pop(key).close()
+            raise
 
     return {"path": build_dir, "launcher": launch, "supports_autotune": False}
 
