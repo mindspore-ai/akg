@@ -749,6 +749,9 @@ FailureOr<SmallVector<ReplacementItem>> WhileOp::parseFormatString() {
 //===----------------------------------------------------------------------===//
 
 LogicalResult ForOp::verify() {
+  if (getParallel() && getStageAttr()) {
+    return emitOpError("parallel and stage are mutually exclusive");
+  }
   Block &body = getBody().front();
   if (body.getNumArguments() != 1 || !isa<IndexType>(body.getArgument(0).getType())) {
     return emitOpError() << "expects exactly one index-typed induction variable";

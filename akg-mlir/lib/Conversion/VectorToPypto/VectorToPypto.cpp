@@ -4536,9 +4536,7 @@ class ScfForallPattern : public OpConversionPattern<scf::ForallOp> {
   }
 };
 
-/// Rewrites `scf.for` into `pypto.range` (which convert-pypto-to-emitpy
-/// lowers to `emitpy.for`, emitted as
-/// `for <iv> in pl.range(lb, ub, step)`): the per-core tile loop.
+/// Rewrites a per-core loop to pypto.pipeline when annotated, or pypto.range otherwise.
 /// Loop-carried values are rejected: the generated kernels are
 /// straight-line tile code with all results flowing through tile stores.
 class ScfForPattern : public OpConversionPattern<scf::ForOp> {
@@ -4554,9 +4552,21 @@ class ScfForPattern : public OpConversionPattern<scf::ForOp> {
     if (!yield || yield.getNumOperands() != 0) {
       return rewriter.notifyMatchFailure(op, "unexpected loop terminator");
     }
-    auto loop = rewriter.create<pypto::RangeOp>(op.getLoc(), mapped(rewriter, op.getLowerBound()),
-                                                mapped(rewriter, op.getUpperBound()), mapped(rewriter, op.getStep()));
-    rewriter.inlineRegionBefore(op.getRegion(), loop.getBody(), loop.getBody().end());
+    Value lower = mapped(rewriter, op.getLowerBound());
+    Value upper = mapped(rewriter, op.getUpperBound());
+    Value step = mapped(rewriter, op.getStep());
+    Operation *loop;
+    if (Attribute pipeline = op->getAttr("pipeline")) {
+      auto stage = dyn_cast<IntegerAttr>(pipeline);
+      if (!stage || !stage.getType().isSignlessInteger(64) || stage.getInt() <= 0) {
+        return op.emitOpError("expected a positive i64 pipeline depth");
+      }
+      loop = rewriter.create<pypto::PipelineOp>(op.getLoc(), lower, upper, step, stage);
+    } else {
+      loop = rewriter.create<pypto::RangeOp>(op.getLoc(), lower, upper, step);
+    }
+    Region &region = loop->getRegion(0);
+    rewriter.inlineRegionBefore(op.getRegion(), region, region.end());
     rewriter.eraseOp(yield);
     rewriter.replaceOp(op, loop);
     return success();

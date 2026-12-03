@@ -817,11 +817,11 @@ static void collectParallelPrefixDims(ArrayRef<mlir::scf::ForOp> band, ArrayRef<
   }
 }
 
-void collectStaticUnitParallelLoops(func::FuncOp func, ArrayRef<scf::ForOp> band, ArrayRef<unsigned> outerTiles,
-                                    SmallVectorImpl<scf::ForOp> &loops) {
+scf::ForOp collectStaticParallelDispatch(func::FuncOp func, ArrayRef<scf::ForOp> band, ArrayRef<unsigned> outerTiles,
+                                         SmallVectorImpl<scf::ForOp> &loops) {
   loops.clear();
-  if (band.empty() || band.front()->getNumResults() != 0) {
-    return;
+  if (band.empty() || (band.front()->getNumResults() != 0 && !isReductionLoopWithIterArgs(band.front()))) {
+    return {};
   }
   SmallVector<unsigned, kSmallVectorSizeSix> dims;
   collectParallelPrefixDims(band, outerTiles, dims);
@@ -829,16 +829,17 @@ void collectStaticUnitParallelLoops(func::FuncOp func, ArrayRef<scf::ForOp> band
   const int64_t cores = getNpuCoreNum(func);
   for (unsigned dim : dims) {
     int64_t work = 0;
-    if (!getStaticParallelTileWork(band[dim], outerTiles[dim], work) || work > cores / totalTiles) {
-      return;
-    }
+    if (!getStaticParallelTileWork(band[dim], outerTiles[dim], work)) return {};
+    if (work > cores / totalTiles) return band.front();
     totalTiles *= work;
   }
+  if (band.front()->getNumResults() != 0) return {};
   for (unsigned dim : dims) {
     if (outerTiles[dim] == 1) {
       loops.push_back(band[dim]);
     }
   }
+  return {};
 }
 
 static Value emitLoopTripCountInCurrentFunc(Location loc, OpBuilder &builder, mlir::scf::ForOp loop) {
@@ -1605,6 +1606,8 @@ static mlir::scf::ForOp createParallelTileLoop(const ParallelTileLoopParams &par
     builder.create<mlir::scf::ForOp>(loc, c0, taskUb, step, ValueRange{},
                                      [](mlir::OpBuilder &nestedBuilder, mlir::Location nestedLoc, mlir::Value,
                                         mlir::ValueRange) { nestedBuilder.create<mlir::scf::YieldOp>(nestedLoc); });
+  // The UB model assumes double buffering; only multi-task dispatch has a next tile.
+  tileLoop->setAttr("pipeline", builder.getI64IntegerAttr(2));
   bandRoot->moveBefore(tileLoop.getBody()->getTerminator());
   return tileLoop;
 }
