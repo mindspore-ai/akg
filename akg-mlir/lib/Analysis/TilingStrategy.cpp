@@ -40,6 +40,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/Dialect/Affine/IR/AffineValueMap.h"
 #include "akg/Utils/Constants.h"
 
 namespace mlir {
@@ -4076,36 +4077,95 @@ int64_t findSmallMathDivisibleCoreTile(int64_t extent, int64_t alignUnit) {
   return extent;
 }
 
-bool tryBuildSmallMathLimitedCorePlan(const NpuBandContext &ctx, BandTilePlan &plan) {
-  int64_t minMathScore = ctx.hasReduction ? kReduceMathComplexityScore : kMediumMathComplexityScore;
-  if (ctx.hasDynamicAxis || ctx.axes.empty() || ctx.graphTemplate == GraphTemplate::TRANSPOSE_OP ||
-      ctx.graphTemplate == GraphTemplate::BROADCAST_OP || ctx.mathComplexityScore < minMathScore ||
-      (hasReduceYAxis(ctx) && !findReduceYVectorTargetAxis(ctx))) {
+bool hasPointwiseSliceAccesses(const NpuBandContext &ctx) {
+  // Recognize an unclassified slice only when its loads are constant translations of its stores.
+  auto ivs = llvm::map_to_vector(ctx.axes, [](const AxisPtr &axis) { return axis->getInductionVar(); });
+  auto identity = AffineMap::getMultiDimIdentityMap(ivs.size(), ivs.front().getContext());
+  bool sawStore = false;
+  auto walk = ctx.axes.front()->getLoopOperation()->walk([&](Operation *op) -> WalkResult {
+    if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      sawStore = true;
+      return success(llvm::equal(store.getIndices(), ivs));
+    }
+    if (auto load = dyn_cast<memref::LoadOp>(op)) {
+      if (load.getIndices().size() != ivs.size()) return WalkResult::interrupt();
+      affine::AffineValueMap delta;
+      affine::AffineValueMap::difference({identity, load.getIndices()}, {identity, ivs}, &delta);
+      return success(delta.getAffineMap().isConstant());
+    }
+    if (auto loop = dyn_cast<scf::ForOp>(op)) return success(loop.getNumRegionIterArgs() == 0);
+    auto dialect = op->getName().getDialectNamespace();
+    return success(isa<scf::YieldOp, affine::AffineApplyOp>(op) || dialect == "arith" || dialect == "math");
+  });
+  return sawStore && !walk.wasInterrupted();
+}
+
+bool isSmallShapeBand(const NpuBandContext &ctx, const NpuModelGraphPtr &graph) {
+  constexpr int64_t kMaxSmallShapeElements = 8192;
+  const auto *hw = akg::findHardwareConfig(graph->arch);
+  int64_t elements = getSliceProduct(ctx.extents, 0, ctx.extents.size());
+  if (!hw || hw->isRegBasedArch || llvm::any_of(ctx.axes, hasRuntimeExtent) || elements > kMaxSmallShapeElements) {
     return false;
   }
+  if (ctx.hasReduction) {
+    auto inner = dyn_cast<scf::ForOp>(ctx.axes.back()->getLoopOperation());
+    return (ctx.graphTemplate == GraphTemplate::DEFAULT || ctx.graphTemplate == GraphTemplate::REDUCTION) &&
+           ctx.lastAxisIsReduction && inferReduceDirection(inner) == ReduceDirection::X &&
+           llvm::count_if(ctx.axes, isReductionAxis) == 1 && elements > ctx.extents.back();
+  }
+  if (ctx.graphTemplate == GraphTemplate::BROADCAST_OP) {
+    if (!ctx.enablePto) return true;
+    // PTO cannot always reshape a padded tile that broadcasts across an interior axis.
+    auto walk = ctx.axes.front()->getLoopOperation()->walk([&](memref::LoadOp load) -> WalkResult {
+      auto order = getMemrefAxisOrder(load.getIndices(), ctx);
+      auto gap = [](size_t lhs, size_t rhs) { return rhs > lhs + 1; };
+      return success(std::adjacent_find(order.begin(), order.end(), gap) == order.end());
+    });
+    return !walk.wasInterrupted();
+  }
+  return ctx.graphTemplate == GraphTemplate::DEFAULT ? hasPointwiseSliceAccesses(ctx)
+                                                     : ctx.graphTemplate == GraphTemplate::PURE_ELEM;
+}
+
+bool tryBuildLimitedCoreTile(const NpuBandContext &ctx, BandTilePlan &plan, int64_t targetCores) {
   initWholeBandPlan(ctx, plan);
   alignPlanTiles(ctx, plan);
   SmallVector<int64_t, kSmallVectorSizeSix> axisTiles(plan.innerTiles.begin(), plan.innerTiles.end());
-  if (!fitsVectorUb(ctx, axisTiles)) {
-    return false;
-  }
   for (size_t i = 0; i < ctx.extents.size(); ++i) {
-    if (isReductionAxis(ctx.axes[i])) {
+    if (isReductionAxis(ctx.axes[i]) || ctx.extents[i] == 1) {
       continue;
     }
     int64_t extent = std::max<int64_t>(ctx.extents[i], 1);
     int64_t alignUnit = i < ctx.axesAlignUnits.size() ? std::max<int64_t>(ctx.axesAlignUnits[i], 1) : 1;
-    int64_t targetCoreTile = findSmallMathDivisibleCoreTile(extent, alignUnit);
-    if (targetCoreTile < extent) {
+    int64_t targetCoreTile = targetCores ? alignUpInt64(ceilDivInt64(extent, targetCores), alignUnit)
+                                         : findSmallMathDivisibleCoreTile(extent, alignUnit);
+    if (targetCores || targetCoreTile < extent) {
+      if (targetCores) axisTiles[i] = targetCoreTile;
       plan.outerTiles[i] = saturateToTileValue(targetCoreTile);
       plan.innerTiles[i] = plan.outerTiles[i];
       break;
     }
   }
+  if (!fitsVectorUb(ctx, axisTiles)) {
+    return false;
+  }
   plan.multiVecAxisMask.assign(ctx.axes.size(), true);
   plan.usesMultiVecScheme = true;
   plan.preserveWholeBandTiles = true;
   return true;
+}
+
+bool tryBuildLimitedCorePlan(const NpuBandContext &ctx, BandTilePlan &plan, const NpuModelGraphPtr &graph) {
+  auto limited = [&](int64_t cores) { return tryBuildLimitedCoreTile(ctx, plan, cores); };
+  int64_t minMathScore = ctx.hasReduction ? kReduceMathComplexityScore : kMediumMathComplexityScore;
+  if (ctx.hasDynamicAxis || ctx.axes.empty()) return false;
+  bool mathBand = ctx.graphTemplate != GraphTemplate::TRANSPOSE_OP &&
+                  ctx.graphTemplate != GraphTemplate::BROADCAST_OP && ctx.mathComplexityScore >= minMathScore &&
+                  (!hasReduceYAxis(ctx) || findReduceYVectorTargetAxis(ctx));
+  if (mathBand && limited(0)) return true;
+  if (!isSmallShapeBand(ctx, graph)) return false;
+  bool preferOne = ctx.extents.size() == 1 && ctx.extents.front() % 2 != 0;
+  return (preferOne && limited(1)) || limited(2) || limited(4);
 }
 
 bool isParallelPrefixVectorAxis(const NpuBandContext &ctx, const BandTilePlan &plan, size_t axisIdx) {
@@ -4468,7 +4528,7 @@ void NpuDefaultTileStrategy::applyTilingToAxes(const NpuModelGraphPtr npuGraph, 
     const auto &bandAxes = entry.second;
     NpuBandContext bandCtx = buildNpuBandContext(npuGraph, bandIdx, bandAxes);
     BandTilePlan bandPlan;
-    bool matched = tryBuildTransposePlan(bandCtx, bandPlan) || tryBuildSmallMathLimitedCorePlan(bandCtx, bandPlan) ||
+    bool matched = tryBuildTransposePlan(bandCtx, bandPlan) || tryBuildLimitedCorePlan(bandCtx, bandPlan, npuGraph) ||
                    tryBuildReductionSuffixPlan(bandCtx, bandPlan) || tryBuildBroadcastSuffixPlan(bandCtx, bandPlan) ||
                    tryBuildElementwisePlan(bandCtx, bandPlan) || tryBuildDynamicSingleAxisVectorPlan(bandCtx, bandPlan);
     if (matched) {
