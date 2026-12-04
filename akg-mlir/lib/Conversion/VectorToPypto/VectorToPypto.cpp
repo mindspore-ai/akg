@@ -1207,7 +1207,12 @@ class CastToPyptoPattern : public OpConversionPattern<SourceOp> {
       rewriter.replaceOp(op, adaptor.getOperands()[0]);
       return success();
     }
-    rewriter.replaceOpWithNewOp<pypto::CastOp>(op, pyptoType(resultType), adaptor.getOperands()[0]);
+    auto castOp = rewriter.replaceOpWithNewOp<pypto::CastOp>(op, pyptoType(resultType), adaptor.getOperands()[0]);
+    if constexpr (std::is_same_v<SourceOp, arith::FPToSIOp>) {
+      castOp.setModeAttr(rewriter.getStringAttr("trunc"));
+    } else if constexpr (std::is_same_v<SourceOp, npuvector::FPToSIOp>) {
+      castOp.setModeAttr(rewriter.getStringAttr("trunc"));
+    }
     return success();
   }
 };

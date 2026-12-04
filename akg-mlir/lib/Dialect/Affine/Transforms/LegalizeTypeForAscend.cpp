@@ -579,6 +579,79 @@ struct LegalizeBF16RewritePattern final : RewritePattern {
   bool enableI64ToI32;
 };
 
+class LegalizeIntegerComparePattern : public OpRewritePattern<arith::CmpIOp> {
+ public:
+  explicit LegalizeIntegerComparePattern(MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern<arith::CmpIOp>(context, benefit) {}
+
+  LogicalResult matchAndRewrite(arith::CmpIOp op, PatternRewriter &rewriter) const override {
+    Value lhs = op.getLhs();
+    Value rhs = op.getRhs();
+    auto type = dyn_cast<IntegerType>(lhs.getType());
+    if (!type || type.getWidth() > 32) {
+      return failure();
+    }
+
+    Location loc = op.getLoc();
+    Pred pred = op.getPredicate();
+    bool unsignedOrder = isUnsignedOrder(pred);
+    if (type.getWidth() < 32) {
+      lhs = widenCompareValue(lhs, type, unsignedOrder, rewriter, loc);
+      rhs = widenCompareValue(rhs, type, unsignedOrder, rewriter, loc);
+    } else if (pred == Pred::eq || pred == Pred::ne) {
+      return failure();
+    } else if (unsignedOrder) {
+      // Flipping the sign bit maps unsigned order to signed order.
+      Value bias = rewriter.create<arith::ConstantIntOp>(loc, INT32_MIN, 32);
+      lhs = rewriter.createOrFold<arith::XOrIOp>(loc, lhs, bias);
+      rhs = rewriter.createOrFold<arith::XOrIOp>(loc, rhs, bias);
+    }
+    if (pred != Pred::eq && pred != Pred::ne) {
+      Value maximum = rewriter.create<arith::MaxSIOp>(loc, lhs, rhs);
+      // max(a,b) == a implements >=; max(a,b) != a implements <.
+      Value selected = compareRhs(pred) ? rhs : lhs;
+      lhs = maximum;
+      rhs = selected;
+      pred = isStrictOrder(pred) ? Pred::ne : Pred::eq;
+    }
+
+    rewriter.replaceOpWithNewOp<arith::CmpIOp>(op, pred, lhs, rhs);
+    return success();
+  }
+
+ private:
+  using Pred = arith::CmpIPredicate;
+
+  static bool isUnsignedOrder(Pred pred) {
+    return pred == Pred::ult || pred == Pred::ule || pred == Pred::ugt || pred == Pred::uge;
+  }
+
+  static bool isStrictOrder(Pred pred) {
+    return pred == Pred::slt || pred == Pred::ult || pred == Pred::sgt || pred == Pred::ugt;
+  }
+
+  static bool compareRhs(Pred pred) {
+    return pred == Pred::sgt || pred == Pred::ugt || pred == Pred::sle || pred == Pred::ule;
+  }
+
+  static Value widenCompareValue(Value value, IntegerType type, bool unsignedOrder, OpBuilder &builder, Location loc) {
+    if (type.getWidth() == 8) {
+      // The conversion through f16 preserves every i8 value exactly.
+      Value fp = builder.createOrFold<arith::SIToFPOp>(loc, builder.getF16Type(), value);
+      Value extended = builder.createOrFold<arith::FPToSIOp>(loc, builder.getI32Type(), fp);
+      if (!unsignedOrder) {
+        return extended;
+      }
+      Value mask = builder.create<arith::ConstantIntOp>(loc, 255, 32);
+      return builder.createOrFold<arith::AndIOp>(loc, extended, mask);
+    }
+    if (unsignedOrder) {
+      return builder.createOrFold<arith::ExtUIOp>(loc, builder.getI32Type(), value);
+    }
+    return builder.createOrFold<arith::ExtSIOp>(loc, builder.getI32Type(), value);
+  }
+};
+
 class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTypeForAscend> {
  public:
   explicit LegalizeTypeForAscend(bool enableI64ToI32_ = false, bool allowIntCmp_ = false,
@@ -646,8 +719,9 @@ class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTyp
     patterns.add<StoreWideFPToBF16Pattern<memref::StoreOp>>(context);
     patterns.add<ExtFOpPattern>(context);
     const auto *hardwareConfig = akg::findHardwareConfig(arch);
+    const bool enableIntegerCompareLegalization = hardwareConfig && !hardwareConfig->isRegBasedArch;
     patterns.add<ExtIOpPattern<arith::ExtSIOp>, ExtIOpPattern<arith::ExtUIOp>>(
-      context, allowIntCmp && hardwareConfig && !hardwareConfig->isRegBasedArch);
+      context, allowIntCmp && enableIntegerCompareLegalization);
     patterns.add<TruncFOpPattern>(context);
     patterns.add<BitcastOpPattern>(context);
     patterns.add<LegalizeBF16RewritePattern>(context, typeConverter, enableI64ToI32);
@@ -659,6 +733,10 @@ class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTyp
       patterns.add<LoadI64ToI32Pattern<memref::LoadOp, memref::StoreOp>>(context);
       patterns.add<StoreI64ToI32Pattern<memref::StoreOp>>(context);
       patterns.add<TruncIOpPattern>(context);
+    }
+
+    if (enableIntegerCompareLegalization) {
+      patterns.add<LegalizeIntegerComparePattern>(context);
     }
 
     GreedyRewriteConfig config;

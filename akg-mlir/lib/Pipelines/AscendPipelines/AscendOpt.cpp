@@ -208,6 +208,15 @@ void createPyptoPipeline(OpPassManager &pm) {
   pm.addPass(createSymbolDCEPass());
 }
 
+void addVectorCanonicalizerPass(OpPassManager &pm, const std::string &arch) {
+  GreedyRewriteConfig canonicalizerConfig;
+  SmallVector<std::string> disabledPatterns;
+  if (!akg::NpuInfo::getInstance(arch).isRegBasedArch()) {
+    disabledPatterns.push_back("CmpFIntToFPConst");
+  }
+  pm.addPass(createCanonicalizerPass(canonicalizerConfig, disabledPatterns));
+}
+
 void createAscendOptPipelineImpl(OpPassManager &pm, const AscendOptPipelineOptions &options) {
   pm.addPass(createAKGOperatorIdentifyPass());
   pm.addPass(createHoistTensorSlicePass());
@@ -298,7 +307,7 @@ void createAscendOptPipelineImpl(OpPassManager &pm, const AscendOptPipelineOptio
     pm.addPass(createAllocBufferShrinkPass());
     // vector
     pm.addPass(createSCFForLoopCanonicalizationPass());
-    pm.addPass(createCanonicalizerPass());
+    addVectorCanonicalizerPass(pm, options.arch);
     pm.addPass(scf::createNPUVectorVectorizePass());
     pm.addPass(npuvector::createElimScfIterArgsPass());
     pm.addPass(createCanonicalizerPass());

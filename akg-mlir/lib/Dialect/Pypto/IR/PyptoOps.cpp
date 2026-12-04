@@ -225,7 +225,7 @@ LogicalResult ReinterpretViewOp::verify() {
 
 LogicalResult CastOp::verify() {
   if (auto mode = getMode()) {
-    if (!llvm::is_contained(ArrayRef<StringRef>{"round", "floor", "ceil"}, *mode)) {
+    if (!llvm::is_contained(ArrayRef<StringRef>{"round", "floor", "ceil", "trunc"}, *mode)) {
       return emitOpError("unknown float-to-int rounding mode: ") << *mode;
     }
   }
