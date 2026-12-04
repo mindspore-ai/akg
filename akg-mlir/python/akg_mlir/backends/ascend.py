@@ -190,6 +190,20 @@ def clear_pypto_runtime_cache():
         del entries[key]
 
 
+def _prepare_pypto_device_arguments(args, parameters):
+    """Convert NCDHW inputs to ND on the torch.compile caller's current stream."""
+    import torch_npu  # pylint: disable=import-outside-toplevel
+    from pypto.pypto_core.ir import ParamDirection  # pylint: disable=import-outside-toplevel
+
+    inputs = {id(arg): arg for arg, param in zip(args, parameters)
+              if param.shape is not None and param.direction == ParamDirection.In
+              and torch_npu.get_npu_format(arg) == torch_npu.Format.NCDHW}
+    if not inputs:
+        return args
+    converted = {key: torch_npu.npu_format_cast(arg, torch_npu.Format.ND) for key, arg in inputs.items()}
+    return [converted.get(id(arg), arg) for arg in args]
+
+
 def _load_pypto_launch(kernel_name, output_dir, num_outputs=None, simulator=False, **_options):
     """Load PyPTO kernels; device workers persist until clear_pypto_runtime_cache()."""
     # Keep optional PyPTO dependencies out of the binary backend's import path.
@@ -254,7 +268,8 @@ def _load_pypto_launch(kernel_name, output_dir, num_outputs=None, simulator=Fals
         if stream is None:
             raise ValueError("PyPTO device tensor launch requires a device stream")
         caller_stream = int(stream)
-        frame = signature.describe_call(args)
+        launch_args = _prepare_pypto_device_arguments(args, artifact.metadata.parameters)
+        frame = signature.describe_call(launch_args)
         packed = ChipStorageTaskArgs()
         for argument in frame.tensors:
             tensor = argument.tensor
