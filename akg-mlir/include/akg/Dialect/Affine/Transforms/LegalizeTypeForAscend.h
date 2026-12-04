@@ -18,6 +18,7 @@
 #define AKG_DIALECT_AFFINE_TRANSFORMS_LEGALIZETYPEFORASCEND_H_
 
 #include <memory>
+#include <string>
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
 
@@ -26,7 +27,8 @@ namespace mlir {
 /// `allowIntCmp` relaxes the i32/i64 cmpi guard for pipelines whose backend
 /// lowers tile integer comparisons natively (emitpypto).
 std::unique_ptr<OperationPass<func::FuncOp>> createLegalizeTypeForAscendPass(bool enableI64ToI32 = false,
-                                                                            bool allowIntCmp = false);
+                                                                             bool allowIntCmp = false,
+                                                                             const std::string &arch = "");
 
 }  // namespace mlir
 
