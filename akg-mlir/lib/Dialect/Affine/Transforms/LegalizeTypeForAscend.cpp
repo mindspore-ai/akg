@@ -28,6 +28,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "akg/Utils/Constants.h"
+#include "akg/Utils/AnalysisForNpu.hpp"
 
 namespace mlir {
 #define GEN_PASS_DEF_LEGALIZETYPEFORASCEND
@@ -133,17 +134,6 @@ static Value convertWideFPToBF16(OpBuilder &builder, Location loc, Value value) 
     return builder.create<arith::TruncFOp>(loc, bf16Type, value);
   }
   return value;
-}
-
-// Decompose i8 -> i64 sign extension into steps that VCast supports (see ArithToHIVM
-// UnaryNPUVectorToHIVMCast: i8 -> f16 -> i32 -> i64).
-static Value convertI8ExtSiToI64(OpBuilder &builder, Location loc, Value v) {
-  auto f16Ty = builder.getF16Type();
-  auto i32Ty = builder.getI32Type();
-  auto i64Ty = builder.getI64Type();
-  Value f16Val = builder.create<arith::SIToFPOp>(loc, f16Ty, v);
-  Value i32Val = builder.create<arith::FPToSIOp>(loc, i32Ty, f16Val);
-  return builder.create<arith::ExtSIOp>(loc, i64Ty, i32Val);
 }
 
 // Pattern to convert (affine|memref).load from bf16 memref to f32
@@ -355,23 +345,42 @@ struct ExtFOpPattern : public OpRewritePattern<arith::ExtFOp> {
   }
 };
 
-// i8 -> i64 extsi: VCast-legal decomposition via float (see ArithToHIVM NPUVector path).
-struct ExtSIOpPattern : public OpRewritePattern<arith::ExtSIOp> {
-  explicit ExtSIOpPattern(MLIRContext *context, PatternBenefit benefit = 3)
-      : OpRewritePattern<arith::ExtSIOp>(context, benefit) {}
-  LogicalResult matchAndRewrite(arith::ExtSIOp op, PatternRewriter &rewriter) const override {
+// Share the FP16 bridge for i8 -> i64 and A2/A3 PyPTO i1/i8 -> i32.
+template <typename ExtOp>
+struct ExtIOpPattern : public OpRewritePattern<ExtOp> {
+  bool bridgeToI32;
+
+  explicit ExtIOpPattern(MLIRContext *context, bool bridgeToI32)
+      : OpRewritePattern<ExtOp>(context, 3), bridgeToI32(bridgeToI32) {}
+
+  LogicalResult matchAndRewrite(ExtOp op, PatternRewriter &rewriter) const override {
     Value in = op.getIn();
     Type inTy = in.getType();
     Type outTy = op.getResult().getType();
-    if (inTy == outTy) {
-      rewriter.replaceOp(op, in);
-      return success();
-    }
-    if (!inTy.isInteger(kI8BitWidth) || !outTy.isInteger(kI64BitWidth)) {
+    bool isBool = inTy.isInteger(kBoolBitWidth);
+    bool isSigned = isa<arith::ExtSIOp>(op.getOperation());
+    bool toI32 = bridgeToI32 && (isBool || inTy.isInteger(kI8BitWidth)) && outTy.isInteger(kI32BitWidth);
+    bool toI64 = isSigned && inTy.isInteger(kI8BitWidth) && outTy.isInteger(kI64BitWidth);
+    if (!toI32 && !toI64) {
       return failure();
     }
-    Value i64Val = convertI8ExtSiToI64(rewriter, op.getLoc(), in);
-    rewriter.replaceOp(op, i64Val);
+    Location loc = op.getLoc();
+    // Bool storage becomes i8 later: preserve 0/1 before applying signed extension.
+    Value half = isBool ? rewriter.create<arith::UIToFPOp>(loc, rewriter.getF16Type(), in).getResult()
+                        : rewriter.create<arith::SIToFPOp>(loc, rewriter.getF16Type(), in).getResult();
+    Value wide = rewriter.create<arith::FPToSIOp>(loc, rewriter.getI32Type(), half);
+    if (isBool && isSigned) {
+      Value zero = rewriter.create<arith::ConstantIntOp>(loc, 0, kI32BitWidth);
+      wide = rewriter.create<arith::SubIOp>(loc, zero, wide);
+    } else if (!isBool && !isSigned) {
+      // PyPTO maps signless i8 to INT8; retain unsigned values 128..255.
+      Value mask = rewriter.create<arith::ConstantIntOp>(loc, 255, kI32BitWidth);
+      wide = rewriter.create<arith::AndIOp>(loc, wide, mask);
+    }
+    if (toI64) {
+      wide = rewriter.create<arith::ExtSIOp>(loc, outTy, wide);
+    }
+    rewriter.replaceOp(op, wide);
     return success();
   }
 };
@@ -549,8 +558,8 @@ struct LegalizeBF16RewritePattern final : RewritePattern {
         enableI64ToI32(enableI64ToI32) {}
   LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rewriter) const override {
     if (isa<affine::AffineLoadOp, affine::AffineStoreOp, arith::ExtFOp, arith::TruncFOp, arith::ConstantOp,
-        arith::BitcastOp, arith::ExtSIOp, arith::TruncIOp, arith::ExtUIOp, arith::IndexCastOp,
-        arith::IndexCastUIOp, memref::LoadOp, memref::StoreOp>(op)) {
+            arith::BitcastOp, arith::ExtSIOp, arith::TruncIOp, arith::ExtUIOp, arith::IndexCastOp, arith::IndexCastUIOp,
+            memref::LoadOp, memref::StoreOp>(op)) {
       return failure();
     }
     if (op->getNumRegions() != 0) {
@@ -572,9 +581,11 @@ struct LegalizeBF16RewritePattern final : RewritePattern {
 
 class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTypeForAscend> {
  public:
-  explicit LegalizeTypeForAscend(bool enableI64ToI32_ = false, bool allowIntCmp_ = false) {
+  explicit LegalizeTypeForAscend(bool enableI64ToI32_ = false, bool allowIntCmp_ = false,
+                                 const std::string &arch_ = "") {
     enableI64ToI32 = enableI64ToI32_;
     allowIntCmp = allowIntCmp_;
+    arch = arch_;
   }
 
   void runOnOperation() override {
@@ -634,7 +645,9 @@ class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTyp
     patterns.add<LoadBF16ToF32Pattern<memref::LoadOp, memref::StoreOp>>(context);
     patterns.add<StoreWideFPToBF16Pattern<memref::StoreOp>>(context);
     patterns.add<ExtFOpPattern>(context);
-    patterns.add<ExtSIOpPattern>(context);
+    const auto *hardwareConfig = akg::findHardwareConfig(arch);
+    patterns.add<ExtIOpPattern<arith::ExtSIOp>, ExtIOpPattern<arith::ExtUIOp>>(
+      context, allowIntCmp && hardwareConfig && !hardwareConfig->isRegBasedArch);
     patterns.add<TruncFOpPattern>(context);
     patterns.add<BitcastOpPattern>(context);
     patterns.add<LegalizeBF16RewritePattern>(context, typeConverter, enableI64ToI32);
@@ -659,7 +672,8 @@ class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTyp
 };
 
 }  // namespace
-std::unique_ptr<OperationPass<func::FuncOp>> createLegalizeTypeForAscendPass(bool enableI64ToI32, bool allowIntCmp) {
-  return std::make_unique<LegalizeTypeForAscend>(enableI64ToI32, allowIntCmp);
+std::unique_ptr<OperationPass<func::FuncOp>> createLegalizeTypeForAscendPass(bool enableI64ToI32, bool allowIntCmp,
+                                                                             const std::string &arch) {
+  return std::make_unique<LegalizeTypeForAscend>(enableI64ToI32, allowIntCmp, arch);
 }
 }  // namespace mlir

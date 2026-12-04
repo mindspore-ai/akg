@@ -193,3 +193,16 @@ func.func @test_i8_to_i64_with_compute(%arg0: memref<4xi8>, %arg1: memref<4xi64>
   }
   return %alloc : memref<4xi64>
 }
+
+// CHECK-LABEL: func.func @test_int_ext_default(
+// CHECK: arith.extui %arg0 : i8 to i32
+// CHECK: arith.extsi %arg0 : i8 to i32
+// CHECK: arith.extui %arg1 : i1 to i32
+// CHECK: arith.extsi %arg1 : i1 to i32
+func.func @test_int_ext_default(%arg0: i8, %arg1: i1) -> (i32, i32, i32, i32) {
+  %0 = arith.extui %arg0 : i8 to i32
+  %1 = arith.extsi %arg0 : i8 to i32
+  %2 = arith.extui %arg1 : i1 to i32
+  %3 = arith.extsi %arg1 : i1 to i32
+  return %0, %1, %2, %3 : i32, i32, i32, i32
+}
