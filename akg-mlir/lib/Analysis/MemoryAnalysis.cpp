@@ -44,6 +44,7 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/AsmState.h"
@@ -3785,13 +3786,35 @@ bool MemoryPeakEstimator::recordSingletonBroadcastBuffers(OpRecord &consumer, in
   return true;
 }
 
+// VectorToPypto broadcasts the numeric lhs of a singleton comparison and
+// rebuilds the packed predicate at the select width. An i8-to-float zero
+// test is canonicalized back to an integer comparison before vectorization.
+static Value singletonMaskInput(Value condition) {
+  Operation *cmp = condition.getDefiningOp();
+  if (!isa_and_nonnull<arith::CmpIOp, arith::CmpFOp>(cmp) || !isConstantSsaValue(cmp->getOperand(1))) return {};
+  Value lhs = cmp->getOperand(0);
+  auto cmpf = dyn_cast<arith::CmpFOp>(cmp);
+  Operation *toFloat = lhs.getDefiningOp();
+  if (cmpf && isa_and_nonnull<arith::UIToFPOp, arith::SIToFPOp>(toFloat) &&
+      toFloat->getOperand(0).getType().isInteger(8) &&
+      (cmpf.getPredicate() == arith::CmpFPredicate::ONE || cmpf.getPredicate() == arith::CmpFPredicate::OEQ) &&
+      matchPattern(cmpf.getRhs(), m_AnyZeroFloat()))
+    return toFloat->getOperand(0);
+  return lhs;
+}
+
 void MemoryPeakEstimator::recordArithmeticBroadcasts(OpRecord &rec, llvm::DenseMap<Value, int64_t> &alignments) {
   if (rec.isVirtualOp || rec.outputBufferIndex < 0 || !rec.sourceOp || !keepsPtoOperandAllocation(rec)) return;
   const auto axes = positiveDimLoopIndicesPrefix(bufferInfoList_[rec.outputBufferIndex].dimLoopIndices);
   auto select = dyn_cast<arith::SelectOp>(rec.sourceOp);
   for (int64_t input : rec.inputBufferIndexes) {
-    if (!select || select.getCondition() != bufferInfoList_[input].originalValue)
-      recordSingletonBroadcastBuffers(rec, input, axes, alignments);
+    if (select && select.getCondition() == bufferInfoList_[input].originalValue) {
+      if (!positiveDimLoopIndicesPrefix(bufferInfoList_[input].dimLoopIndices).empty()) continue;
+      auto lhs = bufferInfoIndexMap_.find(singletonMaskInput(select.getCondition()));
+      if (lhs == bufferInfoIndexMap_.end()) continue;
+      input = lhs->second;
+    }
+    recordSingletonBroadcastBuffers(rec, input, axes, alignments);
   }
 }
 
