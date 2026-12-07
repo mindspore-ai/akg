@@ -916,6 +916,18 @@ static std::optional<APInt> nonFiniteTileBits(StringRef text, Type elementType) 
   return value.bitcastToAPInt();
 }
 
+// A non-finite select literal materializes a full tile. Keep a single-use
+// splat in its consuming loop so main and tail tiles can reuse Vec storage.
+static void sinkSelectSplat(pypto::TileFullOp full) {
+  if (!full->hasOneUse()) return;
+  Operation *user = *full->getUsers().begin();
+  if (!isa<pypto::SelectOp>(user) || !full->getBlock()->findAncestorOpInBlock(*user) ||
+      full->getBlock() == user->getBlock())
+    return;
+  auto tile = dyn_cast<pypto::TileType>(full.getResult().getType());
+  if (tile && nonFiniteTileBits(full.getValue(), tile.getElementType())) full->moveBefore(user);
+}
+
 class TileFullOpPattern : public OpConversionPattern<pypto::TileFullOp> {
  public:
   using OpConversionPattern<pypto::TileFullOp>::OpConversionPattern;
@@ -1889,6 +1901,7 @@ struct ConvertPyptoToEmitPyPass : impl::ConvertPyptoToEmitPyBase<ConvertPyptoToE
 
   void runOnOperation() override {
     func::FuncOp funcOp = getOperation();
+    funcOp.walk(sinkSelectSplat);
     SmallVector<Type> originalInputs(funcOp.getArgumentTypes());
     PyptoToEmitPyTypeConverter typeConverter;
     ConversionTarget target(getContext());
