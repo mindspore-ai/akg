@@ -193,17 +193,36 @@ def clear_pypto_runtime_cache():
 
 
 def _prepare_pypto_device_arguments(args, parameters):
-    """Convert NCDHW inputs to ND on the torch.compile caller's current stream."""
+    """Adapt Torch storage to the lowered PyPTO ABI without copying outputs."""
+    import torch  # pylint: disable=import-outside-toplevel
     import torch_npu  # pylint: disable=import-outside-toplevel
-    from pypto.pypto_core.ir import ParamDirection  # pylint: disable=import-outside-toplevel
 
-    inputs = {id(arg): arg for arg, param in zip(args, parameters)
-              if param.shape is not None and param.direction == ParamDirection.In
-              and torch_npu.get_npu_format(arg) == torch_npu.Format.NCDHW}
-    if not inputs:
-        return args
-    converted = {key: torch_npu.npu_format_cast(arg, torch_npu.Format.ND) for key, arg in inputs.items()}
-    return [converted.get(id(arg), arg) for arg in args]
+    ncdhw_tensors = {
+        id(arg): arg
+        for arg, param in zip(args, parameters)
+        if param.shape is not None
+        and isinstance(arg, torch.Tensor)
+        and torch_npu.get_npu_format(arg) == torch_npu.Format.NCDHW
+    }
+    converted = {
+        key: torch_npu.npu_format_cast(arg, torch_npu.Format.ND)
+        for key, arg in ncdhw_tensors.items()
+    }
+    prepared = [converted.get(id(arg), arg) for arg in args]
+    for index, (argument, parameter) in enumerate(zip(prepared, parameters)):
+        # LegalizeBool lowers bool storage to i8, and signless i8 (including
+        # unsigned Torch bytes) is emitted as pl.INT8. Preserve the bytes; the
+        # generated operations retain logical/unsigned arithmetic semantics.
+        # This must also cover Out/InOut: .to(int8) would allocate a separate
+        # output and discard writes to the caller's original bool/uint8 tensor.
+        if (
+            parameter.shape is not None
+            and str(parameter.dtype) == "int8"
+            and isinstance(argument, torch.Tensor)
+            and argument.dtype in (torch.bool, torch.uint8)
+        ):
+            prepared[index] = argument.view(torch.int8)
+    return prepared
 
 
 def _load_pypto_launch(kernel_name, output_dir, **_options):
