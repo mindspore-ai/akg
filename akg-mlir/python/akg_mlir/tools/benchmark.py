@@ -137,13 +137,13 @@ def run_pypto_kernel(input_file, output_dir, kernel_name, arch, buffers, output_
 
     simulator = getattr(options, "simulator", False)
     output_dir = pathlib.Path(output_dir)
-
     compiled = ascend_compile(
         str(input_file), str(output_dir), kernel_name=kernel_name, arch=arch or None,
         backend="pypto", opt_level=options.opt_level, enable_loop_fusion=True,
         dump_ir=options.dump_ir, mlir_timing=options.mlir_timing,
         dump_ir_path=str(output_dir / f"{kernel_name}_opt.log"),
-        num_outputs=len(output_indexes), simulator=simulator)
+        num_outputs=len(output_indexes), simulator=simulator,
+        profiling=options.profiling)
     artifact = CompiledArtifact.from_dir(compiled.path)
     arguments = _prepare_pypto_arguments(kernel_name, artifact.metadata.parameters, buffers)
     if simulator:
@@ -343,20 +343,27 @@ def _parse_args():
     parser.add_argument("--device-id", type=int, default=None, help="NPU device (defaults to DEVICE_ID or 0)")
     parser.add_argument("-f", "--file", type=str, default="")
     parser.add_argument("-d", "--dir", type=str, default="")
-    parser.add_argument("-tr",
-                        "--prof_trails",
+    parser.add_argument("-tr", "--prof-trails", "--prof_trails",
+                        dest="prof_trails",
                         type=int,
                         required=False,
                         default=0)
-    parser.add_argument("-p", "--profiling", type=bool, default=False)
-    parser.add_argument("-c", "--clear_tmp", type=bool, default=False)
-    parser.add_argument("-ci", "--ci_test", type=bool, default=False)
+    parser.add_argument("-p", "--profiling", action="store_true")
+    parser.add_argument("-c", "--clear-tmp", "--clear_tmp",
+                        dest="clear_tmp", action="store_true")
+    parser.add_argument("-ci", "--ci-test", "--ci_test",
+                        dest="ci_test", action="store_true")
     parser.add_argument("-t", "--threads", type=int, default=1)
-    parser.add_argument("-dump", "--dump_ir", type=bool, default=False)
-    parser.add_argument("-time", "--mlir_timing", type=bool, default=False)
-    parser.add_argument("-r", "--replace_dso", type=bool, default=False)
-    parser.add_argument("-repo", "--repo_path", type=str, default="")
-    parser.add_argument("-af", "--akg_fusion", type=distutils.util.strtobool, default=True)
+    parser.add_argument("-dump", "--dump-ir", "--dump_ir",
+                        dest="dump_ir", action="store_true")
+    parser.add_argument("-time", "--mlir-timing", "--mlir_timing",
+                        dest="mlir_timing", action="store_true")
+    parser.add_argument("-r", "--replace-dso", "--replace_dso",
+                        dest="replace_dso", action="store_true")
+    parser.add_argument("-repo", "--repo-path", "--repo_path",
+                        dest="repo_path", type=str, default="")
+    parser.add_argument("-af", "--akg-fusion", "--akg_fusion",
+                        dest="akg_fusion", type=distutils.util.strtobool, default=True)
     parser.add_argument("-O", "-ol", "--opt-level", dest="opt_level", type=int, default=2,
                         help="Ascend optimization level passed to --ascend-opt (default: 2). "
                              "Supports -O1/-O2 and -ol 1/-ol 2.")

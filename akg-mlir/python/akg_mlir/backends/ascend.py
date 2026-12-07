@@ -62,8 +62,10 @@ class KernelLaunch:
     supports_autotune: bool = True
 
 
-def _load_bisheng_launch(kernel_name, output_dir, dynamic=False, torch_path=None, **_options):
+def _load_bisheng_launch(kernel_name, output_dir, **_options):
     """Reuse the existing binary launcher, loading functions on first execution."""
+    dynamic = _options.get("dynamic", False)
+    torch_path = _options.get("torch_path")
     binary_path = os.path.join(output_dir, f"lib{kernel_name}.so" if dynamic else f"{kernel_name}.o")
     metadata_path = os.path.join(output_dir, kernel_name + ".json")
     check_ascend_compile(binary_path)
@@ -204,8 +206,11 @@ def _prepare_pypto_device_arguments(args, parameters):
     return [converted.get(id(arg), arg) for arg in args]
 
 
-def _load_pypto_launch(kernel_name, output_dir, num_outputs=None, simulator=False, **_options):
+def _load_pypto_launch(kernel_name, output_dir, **_options):
     """Load PyPTO kernels; device workers persist until clear_pypto_runtime_cache()."""
+    num_outputs = _options.get("num_outputs")
+    simulator = _options.get("simulator", False)
+    profiling = _options.get("profiling", False)
     # Keep optional PyPTO dependencies out of the binary backend's import path.
     # pylint: disable=import-outside-toplevel
     from pypto.ir.compiled_artifact import CompiledArtifact
@@ -237,6 +242,10 @@ def _load_pypto_launch(kernel_name, output_dir, num_outputs=None, simulator=Fals
     binaries = RuntimeBuilder(platform).get_binaries(runtime_name)
     config = CallConfig()
     config.aicpu_thread_num = runtime_config.get("aicpu_thread_num", 0)
+    config.enable_chip_swimlane = 4 if profiling else 0
+    config.enable_dep_gen = bool(profiling)
+    if profiling:
+        config.output_prefix = str(pathlib.Path(output_dir) / "swimlane")
     runtime_key = (platform, runtime_name, tuple(str(getattr(binaries, name, None)) for name in (
         "host_path", "aicpu_path", "aicore_path", "dispatcher_path",
         "sim_context_path", "sdma_warmup_path")))
@@ -553,18 +562,7 @@ def _handle_dump_ir(result, dump_ir, dump_ir_path, output_file):
     _write_dump_ir(dump_ir_path, result.stderr)
 
 
-def bisheng_compile(input_file,
-                    output_dir,
-                    kernel_name,
-                    enable_hfusion_compile=False,
-                    enable_hivm_compile=True,
-                    enable_auto_multi_buffer=True,
-                    enable_bin_relocation=False,
-                    dump_ir=False,
-                    dump_ir_path=None,
-                    arch=None,
-                    dyn_shape=False,
-                    ):
+def bisheng_compile(input_file, output_dir, kernel_name, **_options):
     """Using bishengir-compile to generate Ascend binary.
 
     Args:
@@ -580,6 +578,14 @@ def bisheng_compile(input_file,
         dyn_shape: Whether to generate a shared library in the cache directory.
 
     """
+    enable_hfusion_compile = _options.get("enable_hfusion_compile", False)
+    enable_hivm_compile = _options.get("enable_hivm_compile", True)
+    enable_auto_multi_buffer = _options.get("enable_auto_multi_buffer", True)
+    enable_bin_relocation = _options.get("enable_bin_relocation", False)
+    dump_ir = _options.get("dump_ir", False)
+    dump_ir_path = _options.get("dump_ir_path")
+    arch = _options.get("arch")
+    dyn_shape = _options.get("dyn_shape", False)
     output_file = os.path.join(output_dir, f"lib{kernel_name}.so" if dyn_shape else f"{kernel_name}.o")
     block_dim = get_block_dim_from_mlir(input_file)
     dump_ir = dump_ir or (os.environ.get("AKG_DUMP_IR", "0") == "1")
@@ -614,8 +620,11 @@ def _pypto_build_dir(kernel_name, output_dir):
     return os.path.join(output_dir, kernel_name + "_build")
 
 
-def pypto_compile(input_file, output_dir, kernel_name, arch, dump_ir=False, simulator=False, **_options):
+def pypto_compile(input_file, output_dir, kernel_name, **_options):
     """Translate optimized AKG IR and save the compiled PyPTO kernel."""
+    arch = _options.get("arch")
+    dump_ir = _options.get("dump_ir", False)
+    simulator = _options.get("simulator", False)
     # pylint: disable=import-outside-toplevel
     from pypto._artifact_contract import ArtifactExecutionMode
     from pypto.ir.compile import _compile_artifact
@@ -702,7 +711,8 @@ def ascend_compile(
     kernel_name=None,
     torch_path=None,
     num_outputs=None,
-    simulator=False):
+    simulator=False,
+    profiling=False):
     """
     Run MLIR compile for Ascend backend.
 
@@ -716,6 +726,7 @@ def ascend_compile(
         dump_ir_path: Path to dump log file (optional)
         opt_level: Ascend optimization level passed to the C++ pipeline
         simulator: Compile and launch a static PyPTO kernel on the CPU simulator
+        profiling: Collect PyPTO chip swimlane and dependencies under output_dir/swimlane.
 
     Returns:
         KernelLaunch with a callable and optional binary paths.
@@ -747,8 +758,10 @@ def ascend_compile(
                         arch=arch, dump_ir=dump_ir, dyn_shape=dyn_shape,
                         enable_hfusion_compile=not enable_loop_fusion, dump_ir_path=dump_ir_path,
                         **compile_options)
-    return KernelLaunch(**load_backend(name, output_dir, dynamic=dyn_shape, torch_path=torch_path,
-                                      num_outputs=num_outputs, simulator=simulator))
+    return KernelLaunch(**load_backend(
+        name, output_dir, dynamic=dyn_shape, torch_path=torch_path,
+        num_outputs=num_outputs, simulator=simulator,
+        profiling=profiling))
 
 
 def _get_device_shape_for_dyn(data, kernel_name, work_dir):
