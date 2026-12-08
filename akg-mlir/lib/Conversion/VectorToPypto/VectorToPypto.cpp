@@ -3601,27 +3601,15 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
 
   /// Match gate for one broadcast user: comparisons must take the
   /// broadcast as their tile rhs (with a predicate `pl.cmp` can spell);
-  /// selects must take it on exactly one branch with tile operands
-  /// beside it; binary arith ops must take it as the rhs of a tile (or
+  /// binary arith ops must take it as the rhs of a tile (or
   /// the commutative lhs).
   static bool isFusibleUser(Operation *user, Value bcast, bool isTileType(Type)) {
     if (auto cmp = dyn_cast<npuvector::CmpIOp>(user)) {
       return cmp.getRhs() == bcast && isTileType(cmp.getLhs().getType()) && cmpTypeCodeFor(cmp.getPredicate());
     }
     if (auto cmp = dyn_cast<npuvector::CmpFOp>(user)) {
-      return cmp.getRhs() == bcast && isTileType(cmp.getLhs().getType()) && cmpTypeCodeFor(cmp.getPredicate());
-    }
-    if (auto select = dyn_cast<npuvector::SelectOp>(user)) {
-      bool trueIsBcast = select.getTrueValue() == bcast;
-      bool falseIsBcast = select.getFalseValue() == bcast;
-      if (trueIsBcast == falseIsBcast) {
-        return false;
-      }
-      Value other = trueIsBcast ? select.getFalseValue() : select.getTrueValue();
-      Value scalar = cast<npuvector::BroadcastOp>(bcast.getDefiningOp()).getSource();
-      // Keep infinities/NaNs as tile constants: scalar select literals lose
-      // their bit-pattern spelling in PTOAS, while tile.full preserves it.
-      return isTileType(other.getType()) && isTileType(select.getCondition().getType()) &&
+      Value scalar = bcast.getDefiningOp<npuvector::BroadcastOp>().getSource();
+      return cmp.getRhs() == bcast && isTileType(cmp.getLhs().getType()) && cmpTypeCodeFor(cmp.getPredicate()) &&
              !isNonFiniteScalarConstant(scalar);
     }
     if (isFusableArithBinary(user)) {
@@ -3658,25 +3646,7 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
   /// Rewrites one matched consumer onto its scalar form in place: the
   /// comparison keeps its tile lhs with the scalar rhs (packed through
   /// the mask rewriter), binary arith swaps into the runtime's
-  /// tile-first form, clamps map onto the tile-scalar TMAXS/TMINS forms,
-  /// and selects take the scalar on the broadcast's branch.
-  static void rewriteFusedSelect(npuvector::SelectOp select, Value scalar, Value bcast,
-                                 ConversionPatternRewriter &rewriter) {
-    bool trueIsBcast = select.getTrueValue() == bcast;
-    Value data = mapped(rewriter, trueIsBcast ? select.getFalseValue() : select.getTrueValue());
-    Value mask = mapped(rewriter, select.getCondition());
-    auto dataTile = dyn_cast<pypto::TileType>(data.getType());
-    auto maskTile = dyn_cast<pypto::TileType>(mask.getType());
-    if (dataTile && maskTile && dataTile.getShape() == ArrayRef<int64_t>({1, 1}) &&
-        maskTile.getShape() == ArrayRef<int64_t>({1})) {
-      auto flat = pypto::TileType::get(rewriter.getContext(), dataTile.getElementType(), {1});
-      data = rewriter.create<pypto::ReshapeOp>(select.getLoc(), flat, data, ValueRange{}, ValueRange{});
-    }
-    Value literal = mapped(rewriter, scalar);
-    rewriter.replaceOpWithNewOp<pypto::SelectOp>(select, pyptoResultTypes(select, ValueRange{data, literal}).front(),
-                                                 mask, trueIsBcast ? literal : data, trueIsBcast ? data : literal);
-  }
-
+  /// tile-first form, and clamps map onto the tile-scalar TMAXS/TMINS forms.
   static void rewriteFusedUser(Operation *user, Value scalar, Value bcast, ConversionPatternRewriter &rewriter,
                                ValueRange operands = {}) {
     if (auto cmp = dyn_cast<npuvector::CmpIOp>(user)) {
@@ -3745,8 +3715,6 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
         rewriter.replaceOpWithNewOp<pypto::MinimumsOp>(user, pyptoResultTypes(user, operands), mapped(rewriter, tile),
                                                        mapped(rewriter, scalar));
       }
-    } else {
-      rewriteFusedSelect(cast<npuvector::SelectOp>(user), scalar, bcast, rewriter);
     }
   }
 
@@ -3759,18 +3727,12 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
                                          "scalar fusion needs a scalar "
                                          "source");
     }
-    // Match phase: every consumer must compare the broadcast as its rhs
-    // or select it on exactly one branch; a select additionally demands
-    // a literal scalar source (see isLiteralScalar).
+    // The producer can disappear only when every remaining use accepts a scalar.
     SmallVector<Operation *> users(op->getUsers());
     if (llvm::any_of(users, [&](Operation *user) { return !isFusibleUser(user, op.getResult(), isTileType); })) {
       return rewriter.notifyMatchFailure(op,
                                          "scalar fusion only feeds tile-rhs comparisons, "
-                                         "one-branch selects, and binary arith ops");
-    }
-    if (llvm::any_of(users, [](Operation *user) { return isa<npuvector::SelectOp>(user); }) &&
-        !isLiteralScalar(op.getSource())) {
-      return rewriter.notifyMatchFailure(op, "select fusion needs a literal scalar with a PyPTO dtype");
+                                         "and binary arith ops");
     }
     for (Operation *user : users) {
       for (Value operand : user->getOperands()) {
@@ -3782,8 +3744,7 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
         }
       }
     }
-    // A select may consume a comparison that uses the same broadcast.
-    // Rewrite that producer first so the select receives its mapped Tile.
+    // Rewrite dependent consumers in definition order.
     if (!computeTopologicalSorting(users)) {
       return rewriter.notifyMatchFailure(op, "broadcast consumers have cyclic dependencies");
     }
@@ -3803,22 +3764,7 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
   }
 };
 
-/// Every comparison/select consumer must accept the same scalar fusion.
-static bool scalarBroadcastUsersAreFusible(npuvector::BroadcastOp broadcast) {
-  auto isTileType = [](Type type) { return isa<VectorType, npuvector::NPUVectorType, pypto::TileType>(type); };
-  if (llvm::any_of(broadcast->getUsers(), [&](Operation *user) {
-        return !ScalarBroadcastFusionPattern::isFusibleUser(user, broadcast.getResult(), isTileType);
-      })) {
-    return false;
-  }
-  return !llvm::any_of(broadcast->getUsers(), [](Operation *user) { return isa<npuvector::SelectOp>(user); }) ||
-         ScalarBroadcastFusionPattern::isLiteralScalar(broadcast.getSource());
-}
-
 static bool hasScalarBroadcastConsumerForm(Operation *op, size_t operandCount) {
-  if (isa<npuvector::SelectOp>(op)) {
-    return operandCount == 3;
-  }
   return operandCount == 2 &&
          (isa<npuvector::CmpIOp, npuvector::CmpFOp>(op) || ScalarBroadcastFusionPattern::isFusableArithBinary(op) ||
           ScalarBroadcastFusionPattern::isFusableClampBinary(op));
@@ -3828,24 +3774,14 @@ static bool hasScalarBroadcastConsumerForm(Operation *op, size_t operandCount) {
 /// cannot yet construct the converted Tile. Reuse the same scalar rewrite
 /// at the consumer once its mapped data Tile is available.
 static bool fuseScalarBroadcastConsumer(Operation *op, ValueRange operands, ConversionPatternRewriter &rewriter) {
-  bool select = isa<npuvector::SelectOp>(op);
-  bool comparison = isa<npuvector::CmpIOp, npuvector::CmpFOp>(op);
-  if (!hasScalarBroadcastConsumerForm(op, operands.size())) {
-    return false;
-  }
+  if (!hasScalarBroadcastConsumerForm(op, operands.size())) return false;
   auto isTileType = [](Type type) { return isa<VectorType, npuvector::NPUVectorType, pypto::TileType>(type); };
-  SmallVector<unsigned> scalarIndices = select ? SmallVector<unsigned>{1u, 2u} : SmallVector<unsigned>{1u, 0u};
-  for (unsigned scalarIndex : scalarIndices) {
+  for (unsigned scalarIndex : {1u, 0u}) {
     auto broadcast = op->getOperand(scalarIndex).getDefiningOp<npuvector::BroadcastOp>();
-    unsigned tileIndex = select ? 3 - scalarIndex : 1 - scalarIndex;
+    unsigned tileIndex = 1 - scalarIndex;
     if (!broadcast || isTileType(broadcast.getSource().getType()) ||
         !isa<pypto::TileType>(operands[tileIndex].getType()) ||
-        (select && (!isa<pypto::TileType>(operands[0].getType()) ||
-                    !ScalarBroadcastFusionPattern::isLiteralScalar(broadcast.getSource()))) ||
         !ScalarBroadcastFusionPattern::isFusibleUser(op, broadcast.getResult(), isTileType)) {
-      continue;
-    }
-    if ((select || comparison) && !scalarBroadcastUsersAreFusible(broadcast)) {
       continue;
     }
     SmallVector<Value> fusedOperands{operands[tileIndex], mapped(rewriter, broadcast.getSource())};
@@ -3856,27 +3792,62 @@ static bool fuseScalarBroadcastConsumer(Operation *op, ValueRange operands, Conv
   return false;
 }
 
-// Keep literal arithmetic operands scalar before tile materialization.
-static void foldLiteralArithmeticBroadcasts(func::FuncOp funcOp) {
-  funcOp.walk([](npuvector::BroadcastOp broadcast) {
-    Value scalar = broadcast.getSource();
-    Value result = broadcast.getResult();
-    if (!isa<FloatType>(scalar.getType()) || !ScalarBroadcastFusionPattern::isLiteralScalar(scalar)) {
-      return;
+// Preserve ordered/unordered semantics before both predicates lower to the same
+// PyPTO cmp code. Only use complements that a single PyPTO comparison expresses.
+static bool invertFloatSelectMask(Operation *select, Value literal, Value tile,
+                                   SmallVectorImpl<Operation *> &deadCmps) {
+  auto cmp = select->getOperand(0).getDefiningOp<npuvector::CmpFOp>();
+  auto lhsType = cmp ? dyn_cast<ShapedType>(cmp.getLhs().getType()) : ShapedType();
+  if (!lhsType || !lhsType.getElementType().isF32()) return false;
+  using Pred = arith::CmpFPredicate;
+  Pred inverse;
+  switch (cmp.getPredicate()) {
+    case Pred::ULT: inverse = Pred::OGE; break;
+    case Pred::ULE: inverse = Pred::OGT; break;
+    case Pred::UGT: inverse = Pred::OLE; break;
+    case Pred::UGE: inverse = Pred::OLT; break;
+    case Pred::UNE: inverse = Pred::OEQ; break;
+    default: return false;
+  }
+  OpBuilder builder(select);
+  Value mask = builder.create<npuvector::CmpFOp>(cmp.getLoc(), cmp.getType(), inverse, cmp.getLhs(), cmp.getRhs());
+  select->setOperands(ValueRange{mask, tile, literal});
+  if (cmp->use_empty()) deadCmps.push_back(cmp);
+  return true;
+}
+
+static bool canFoldArithmeticBroadcast(Operation *user, unsigned index, bool staticShape) {
+  return staticShape && index == 1 && ScalarBroadcastFusionPattern::isFusableArithBinary(user) &&
+         isa<ShapedType>(user->getOperand(0).getType()) && !user->getOperand(0).getDefiningOp<npuvector::BroadcastOp>();
+}
+
+// Fold each use independently. A store or another tile-only user keeps its broadcast.
+static void foldLiteralBroadcasts(func::FuncOp funcOp) {
+  SmallVector<Operation *> deadCmps;
+  funcOp.walk([&](npuvector::BroadcastOp broadcast) {
+    // A dynamic broadcast can supply a select literal when the other branch carries the tile extents.
+    bool staticShape = broadcast.getResult().getType().hasStaticShape();
+    Value literal = broadcast.getSource();
+    if (!ScalarBroadcastFusionPattern::isLiteralScalar(literal)) return;
+    for (OpOperand &use : llvm::make_early_inc_range(broadcast.getResult().getUses())) {
+      Operation *user = use.getOwner();
+      unsigned index = use.getOperandNumber();
+      if (isa<npuvector::SelectOp, arith::SelectOp>(user) && index != 0) {
+        // PyPTO needs at least one data tile. Prefer a scalar false branch for two splats.
+        Value other = user->getOperand(3 - index);
+        if (!isa<ShapedType>(other.getType())) continue;
+        auto otherBroadcast = other.getDefiningOp<npuvector::BroadcastOp>();
+        if (otherBroadcast && ScalarBroadcastFusionPattern::isLiteralScalar(otherBroadcast.getSource()) &&
+            (!staticShape || (index == 1 && otherBroadcast.getResult().getType().hasStaticShape()))) continue;
+        if (index == 1 && invertFloatSelectMask(user, literal, other, deadCmps)) continue;
+      } else if (!canFoldArithmeticBroadcast(user, index, staticShape)) {
+        continue;
+      }
+      use.set(literal);
     }
-    if (!llvm::all_of(result.getUsers(), [&](Operation *user) {
-          return ScalarBroadcastFusionPattern::isFusableArithBinary(user) &&
-                 user->getOperand(1) == result &&
-                 !user->getOperand(0).getDefiningOp<npuvector::BroadcastOp>() &&
-                 ScalarBroadcastFusionPattern::isFusibleArithBinaryUser(user, result, [](Type type) {
-                   return isa<npuvector::NPUVectorType>(type);
-                 });
-        })) {
-      return;
-    }
-    result.replaceAllUsesWith(scalar);
-    broadcast.erase();
+    if (broadcast->use_empty()) broadcast.erase();
   });
+  for (Operation *cmp : deadCmps) cmp->erase();
 }
 
 /// Rewrites a transpose into `pypto.transpose`: PyPTO swaps exactly
@@ -3932,46 +3903,6 @@ class TransposePattern : public OpConversionPattern<TransposeOp> {
   }
 };
 
-/// Materializes a select branch for `pypto.select`: tile branches pass
-/// through unchanged, while constant scalar branches become full tiles --
-/// that materialization needs a static shape, since a dynamic tile_full
-/// would have no extents to bind. Returns a null value when the branch is
-/// neither a tile nor a materializable constant.
-static Value materializeSelectBranch(Value branch, bool staticShape, Type convertedResult, Location loc,
-                                     ConversionPatternRewriter &rewriter) {
-  if (isa<ShapedType>(branch.getType())) {
-    return branch;
-  }
-  if (!staticShape) {
-    return Value();
-  }
-  auto constOp = branch.getDefiningOp<arith::ConstantOp>();
-  if (!constOp) {
-    return Value();
-  }
-  std::optional<std::string> text;
-  if (auto floatAttr = dyn_cast<FloatAttr>(constOp.getValue())) {
-    text = floatToPythonText(floatAttr.getValue());
-  } else if (auto intAttr = dyn_cast<IntegerAttr>(constOp.getValue())) {
-    if (!intAttr.getType().isInteger(1)) {
-      text = intToPythonText(intAttr.getValue());
-    }
-  }
-  if (!text) {
-    return Value();
-  }
-  return createTileFull(loc, pyptoExtentType(convertedResult, ValueRange{}), rewriter.getStringAttr(*text),
-                               ValueRange{}, rewriter)
-    .getResult();
-}
-
-/// Re-spells a constant select branch full with 32-byte-padded allocation
-/// rows: the full spells the padded allocation in its extents while its
-/// result type keeps naming the valid shape, the same split the
-/// sibling-bounds raise on `tile_full` uses; the reshape keeps that static
-/// type too -- the verifiers only check the element count against the
-/// full's own type and the select demands the branches match its result
-/// shape verbatim.
 template <typename SelectOp>
 class SelectPattern : public OpConversionPattern<SelectOp> {
  public:
@@ -3999,35 +3930,64 @@ class SelectPattern : public OpConversionPattern<SelectOp> {
     if (!isa<ShapedType>(op.getCondition().getType())) {
       return rewriter.notifyMatchFailure(op, "condition must be a tile");
     }
-    if (fuseScalarBroadcastConsumer(op, adaptor.getOperands(), rewriter)) {
+    Location loc = op.getLoc();
+    Value mask = adaptor.getCondition();
+    Value data = adaptor.getTrueValue(), scalar = adaptor.getFalseValue();
+    bool scalarTrue = !isa<ShapedType>(op.getTrueValue().getType());
+    if (scalarTrue) std::swap(data, scalar);
+    auto tile = dyn_cast<pypto::TileType>(data.getType());
+    if (tile && !isa<ShapedType>(scalar.getType())) {
+      auto maskTile = cast<pypto::TileType>(mask.getType());
+      if (tile.getShape() == ArrayRef<int64_t>({1, 1}) && maskTile.getShape() == ArrayRef<int64_t>({1})) {
+        tile = pypto::TileType::get(rewriter.getContext(), tile.getElementType(), {1});
+        data = rewriter.create<pypto::ReshapeOp>(loc, tile, data, ValueRange{}, ValueRange{});
+      }
+      if (scalarTrue) mask = invertMask(mask, loc, rewriter);
+      Type result = tile;
+      FloatAttr literal;
+      Value source = scalarTrue ? op.getTrueValue() : op.getFalseValue();
+      if (matchPattern(source, m_Constant(&literal)) && !literal.getValue().isFinite()) {
+        // Select non-finite literals by their exact bits, including the NaN payload.
+        APInt bits = literal.getValue().bitcastToAPInt();
+        auto integer = rewriter.getIntegerType(bits.getBitWidth());
+        scalar = rewriter.create<arith::ConstantOp>(loc, rewriter.getIntegerAttr(integer, bits));
+        tile = pypto::TileType::get(rewriter.getContext(), integer, tile.getShape());
+        data = rewriter.create<pypto::ReinterpretViewOp>(loc, tile, data);
+      }
+      Value selected = rewriter.create<pypto::SelectOp>(loc, tile, mask, data, scalar);
+      if (tile != result) selected = rewriter.create<pypto::ReinterpretViewOp>(loc, result, selected);
+      rewriter.replaceOp(op, selected);
       return success();
     }
-
-    Location loc = op.getLoc();
-    Type convertedResult = pyptoResultType(op->getResult(0));
-    // Converted data branches carry the physical shape; the source graph
-    // may still describe a smaller logical allocation.
-    for (Value branch : adaptor.getOperands().drop_front()) {
-      if (auto tile = dyn_cast<pypto::TileType>(branch.getType())) {
-        convertedResult = pyptoType(convertedResult, tile.getShape());
-        break;
-      }
-    }
-    bool staticShape = resultType.hasStaticShape();
-
-    Value trueBranch = materializeSelectBranch(op.getTrueValue(), staticShape, convertedResult, loc, rewriter);
-    Value falseBranch = materializeSelectBranch(op.getFalseValue(), staticShape, convertedResult, loc, rewriter);
-    if (!trueBranch || !falseBranch) {
-      return rewriter.notifyMatchFailure(op,
-                                         "select branches must be tiles, or constant scalars on a "
-                                         "statically shaped select");
-    }
-
-    // The target result carries the physical allocation, while branch
-    // views retain the valid region for the positional select call.
-    rewriter.replaceOpWithNewOp<pypto::SelectOp>(op, pyptoType(convertedResult), mapped(rewriter, op.getCondition()),
-                                                 mapped(rewriter, trueBranch), mapped(rewriter, falseBranch));
+    Type result = tile ? Type(tile) : pyptoType(pyptoResultType(op->getResult(0)));
+    rewriter.replaceOpWithNewOp<pypto::SelectOp>(op, result, mask, adaptor.getTrueValue(), adaptor.getFalseValue());
     return success();
+  }
+
+ private:
+  static Value invertMask(Value mask, Location loc, ConversionPatternRewriter &rewriter) {
+    using Pred = pypto::CmpPredicate;
+    auto cmp = mask.getDefiningOp<pypto::CmpOp>();
+    if (cmp && isa<IntegerType>(cast<pypto::TileType>(cmp.getLhs().getType()).getElementType())) {
+      Pred inverse = cmp.getPredicate();
+      switch (cmp.getPredicate()) {
+        case Pred::eq: inverse = Pred::ne; break;
+        case Pred::ne: inverse = Pred::eq; break;
+        case Pred::lt: inverse = Pred::ge; break;
+        case Pred::le: inverse = Pred::gt; break;
+        case Pred::gt: inverse = Pred::le; break;
+        case Pred::ge: inverse = Pred::lt; break;
+      }
+      return rewriter.create<pypto::CmpOp>(loc, mask.getType(), inverse, cmp.getLhs(), cmp.getRhs());
+    }
+    // Complement the computed lanes for floating comparisons (including unordered
+    // NaN lanes) and for masks with no visible comparison producer.
+    Type type = unpackedMaskType(mask.getType(), rewriter.getContext());
+    Value zeros = createMaskUnpackBranch(loc, type, maskUnpackAllocation(mask), commonMaskOperandValidExtents(mask),
+                                         "0", rewriter);
+    Value one = rewriter.create<arith::ConstantIntOp>(loc, 1, 32);
+    Value lanes = rewriter.create<pypto::SelectOp>(loc, type, mask, zeros, one);
+    return rewriter.create<pypto::CmpOp>(loc, mask.getType(), Pred::eq, lanes, one);
   }
 };
 
@@ -5738,7 +5698,7 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
     // type converter and target freeze the value types.
     foldInsertSliceIntoReductions(funcOp);
     liftScalarCmpSelects(funcOp);
-    foldLiteralArithmeticBroadcasts(funcOp);
+    foldLiteralBroadcasts(funcOp);
     sinkSingletonTransferReads(funcOp);
 
     VectorToPyptoTypeConverter typeConverter(ctx);

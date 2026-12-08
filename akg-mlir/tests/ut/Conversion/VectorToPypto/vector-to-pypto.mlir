@@ -164,16 +164,19 @@ func.func @test_scalar_broadcast_fusion(%arg0 : memref<1x32xf32>, %arg1 : memref
   // CHECK: %[[V0:.*]] = emitpy.call_opaque "pl.load"(%arg0)
   // CHECK: %[[V1:.*]] = emitpy.call_opaque "pl.load"(%arg1)
   // CHECK: %[[C:.*]] = emitpy.call_opaque "pl.tile.cmps"(%[[V0]]) {{.*}}pl.const(0.0, pl.FP32)
-  // CHECK: emitpy.call_opaque "pl.tile.select"(%[[C]], %[[V1]]) {{.*}}pl.const(0.0, pl.FP32)
+  // CHECK: %[[LANES:.*]] = emitpy.call_opaque "pl.tile.select"(%[[C]],
+  // CHECK: %[[INV:.*]] = emitpy.call_opaque "pl.tile.cmps"(%[[LANES]])
+  // CHECK: emitpy.call_opaque "pl.tile.select"(%[[INV]], %[[V1]]) {{.*}}pl.const(0.0, pl.FP32)
   // CHECK: emitpy.call_opaque "pl.store"
 
   // PYPTO-LABEL: func.func @test_scalar_broadcast_fusion(
   // PYPTO: %[[CST:.*]] = pypto.constant "0.0" : f32
   // PYPTO: %[[V0:.*]] = pypto.load %arg0[{{.*}}] : memref<1x32xf32> -> !pypto.tile<f32, [1, 32]>
   // PYPTO: %[[V1:.*]] = pypto.load %arg1[{{.*}}] : memref<1x32xf32> -> !pypto.tile<f32, [1, 32]>
-  // PYPTO-NOT: pypto.tile_full
   // PYPTO: %[[CMP:.*]] = pypto.cmp {{ *}}le, %[[V0]], %[[CST]] : !pypto.tile<f32, [1, 32]>, f32 -> !pypto.tile<i1, [1, 32]>
-  // PYPTO: pypto.select %[[CMP]], %[[CST]], %[[V1]] : !pypto.tile<i1, [1, 32]>, f32, !pypto.tile<f32, [1, 32]> to !pypto.tile<f32, [1, 32]>
+  // PYPTO: %[[LANES:.*]] = pypto.select %[[CMP]],
+  // PYPTO: %[[INV:.*]] = pypto.cmp eq, %[[LANES]],
+  // PYPTO: pypto.select %[[INV]], %[[V1]], {{.*}} : !pypto.tile<i1, [1, 32]>, !pypto.tile<f32, [1, 32]>, f32
   // PYPTO: pypto.store {{.*}}, %arg2[{{.*}}]
 
   %c0 = arith.constant 0 : index
@@ -200,7 +203,9 @@ func.func @test_scalar_broadcast_no_fusion(%arg0 : memref<1x32xf32>, %arg1 : mem
   // the comparison stays in tile-vs-tile form.
   // CHECK: %[[CARRIER:.*]] = emitpy.call_opaque "pl.tile.full"()
   // CHECK: %[[C:.*]] = emitpy.call_opaque "pl.cmp"(%[[CARRIER]], %[[V0]])
-  // CHECK: emitpy.call_opaque "pl.tile.select"(%[[C]], %[[CARRIER]], %[[V1]])
+  // CHECK: %[[LANES:.*]] = emitpy.call_opaque "pl.tile.select"(%[[C]],
+  // CHECK: %[[INV:.*]] = emitpy.call_opaque "pl.tile.cmps"(%[[LANES]])
+  // CHECK: emitpy.call_opaque "pl.tile.select"(%[[INV]], %[[V1]])
   // CHECK: emitpy.call_opaque "pl.store"
 
   // PYPTO-LABEL: func.func @test_scalar_broadcast_no_fusion(
@@ -208,7 +213,9 @@ func.func @test_scalar_broadcast_no_fusion(%arg0 : memref<1x32xf32>, %arg1 : mem
   // PYPTO: %[[V1:.*]] = pypto.load %arg1[{{.*}}] : memref<1x32xf32> -> !pypto.tile<f32, [1, 32]>
   // PYPTO: %[[CARRIER:.*]] = pypto.tile_full "0.0" : !pypto.tile<f32, [1, 32]>
   // PYPTO: %[[CMP:.*]] = pypto.cmp {{ *}}le, %[[CARRIER]], %[[V0]] : !pypto.tile<f32, [1, 32]>, !pypto.tile<f32, [1, 32]> -> !pypto.tile<i1, [1, 32]>
-  // PYPTO: pypto.select %[[CMP]], %[[CARRIER]], %[[V1]] : !pypto.tile<i1, [1, 32]>, !pypto.tile<f32, [1, 32]>, !pypto.tile<f32, [1, 32]> to !pypto.tile<f32, [1, 32]>
+  // PYPTO: %[[LANES:.*]] = pypto.select %[[CMP]],
+  // PYPTO: %[[INV:.*]] = pypto.cmp eq, %[[LANES]],
+  // PYPTO: pypto.select %[[INV]], %[[V1]], {{.*}} : !pypto.tile<i1, [1, 32]>, !pypto.tile<f32, [1, 32]>, f32
   // PYPTO: pypto.store {{.*}}, %arg2[{{.*}}]
 
   %c0 = arith.constant 0 : index
@@ -888,15 +895,17 @@ func.func @test_padded_operations(%arg0 : memref<1x6xf32>, %arg1 : memref<1xf32>
 func.func @test_mapped_cmp_select(%arg0 : memref<10xi64>, %arg1 : memref<10xi8>, %arg2 : memref<10xi64>, %arg3 : memref<32xf32>, %arg4 : memref<2x32xf32>, %arg5 : memref<2x32xf32>) {
   // PYPTO-LABEL: func.func @test_mapped_cmp_select(
   // PYPTO: %[[DIFF:.*]] = pypto.sub {{.*}} to !pypto.tile<i32, [10]>
-  // PYPTO: %[[MASK:.*]] = pypto.cmp lt, %[[DIFF]], {{.*}} -> !pypto.tile<i1, [10]>
-  // PYPTO: %[[SELECTED:.*]] = pypto.select %[[MASK]], {{.*}}, %[[DIFF]] : !pypto.tile<i1, [10]>, i32, !pypto.tile<i32, [10]> to !pypto.tile<i32, [10]>
+  // PYPTO: %[[MASK:.*]] = pypto.cmp ge, %[[DIFF]], {{.*}} -> !pypto.tile<i1, [10]>
+  // PYPTO: %[[SELECTED:.*]] = pypto.select %[[MASK]], %[[DIFF]], {{.*}} : !pypto.tile<i1, [10]>, !pypto.tile<i32, [10]>, i32 to !pypto.tile<i32, [10]>
   // PYPTO: %[[WIDE:.*]] = pypto.cast %[[SELECTED]] : !pypto.tile<i32, [10]> to !pypto.tile<i64, [10]>
   // PYPTO: pypto.reshape %[[WIDE]] : !pypto.tile<i64, [10]> to !pypto.tile<i64, [1, 10]>
   // PYPTO: %[[DATA:.*]] = pypto.load %arg4[{{.*}}] : memref<2x32xf32> -> !pypto.tile<f32, [2, 32]>
   // PYPTO: %[[CARRIER:.*]] = pypto.tile_full "0.0" extents[{{.*}}] : !pypto.tile<f32, [2, 32]>
   // PYPTO: %[[LIFTED:.*]] = pypto.col_expand_add %[[CARRIER]], {{.*}} to !pypto.tile<f32, [2, 32]>
   // PYPTO: %[[COLUMN_MASK:.*]] = pypto.cmp {{ *}}eq, %[[LIFTED]], {{.*}} -> !pypto.tile<i1, [2, 32]>
-  // PYPTO: %[[COLUMN_SELECT:.*]] = pypto.select %[[COLUMN_MASK]], {{.*}}, %[[DATA]] : !pypto.tile<i1, [2, 32]>, f32, !pypto.tile<f32, [2, 32]> to !pypto.tile<f32, [2, 32]>
+  // PYPTO: %[[LANES:.*]] = pypto.select %[[COLUMN_MASK]],
+  // PYPTO: %[[INV:.*]] = pypto.cmp eq, %[[LANES]],
+  // PYPTO: %[[COLUMN_SELECT:.*]] = pypto.select %[[INV]], %[[DATA]], {{.*}} : !pypto.tile<i1, [2, 32]>, !pypto.tile<f32, [2, 32]>, f32 to !pypto.tile<f32, [2, 32]>
   // PYPTO: pypto.store %[[COLUMN_SELECT]], %arg5[{{.*}}]
   // CHECK-LABEL: func.func @test_mapped_cmp_select(
   // CHECK: %[[OUT:.*]] = emitpy.call_opaque "pl.reshape"(%arg2)
@@ -996,8 +1005,8 @@ func.func @scalar_bf16_masked_fill(%mask : memref<32xi8>, %input : memref<32xbf1
   // PYPTO-NEXT: %[[MASK:.*]] = pypto.load %arg0[%arg3] : memref<32xi8> -> !pypto.tile<i8, [1]>
   // PYPTO-NEXT: %[[INPUT:.*]] = pypto.load %arg1[%arg3] : memref<32xbf16> -> !pypto.tile<bf16, [1]>
   // PYPTO-NEXT: %[[WIDE:.*]] = pypto.cast %[[INPUT]] : !pypto.tile<bf16, [1]> to !pypto.tile<f32, [1]>
-  // PYPTO: %[[COND:.*]] = pypto.cmp ne, %[[MASK]], {{.*}} -> !pypto.tile<i1, [1]>
-  // PYPTO: %[[SELECTED:.*]] = pypto.select %[[COND]], %{{.*}}, %[[WIDE]] :
+  // PYPTO: %[[COND:.*]] = pypto.cmp eq, %[[MASK]], {{.*}} -> !pypto.tile<i1, [1]>
+  // PYPTO: %[[SELECTED:.*]] = pypto.select %[[COND]], %[[WIDE]], %{{.*}} :
   // PYPTO: %[[RESULT:.*]] = pypto.cast %[[SELECTED]] : !pypto.tile<f32, [1]> to !pypto.tile<bf16, [1]>
   // PYPTO: %[[ROW:.*]] = pypto.reshape %[[RESULT]] : !pypto.tile<bf16, [1]> to !pypto.tile<bf16, [1, 1]>
   // PYPTO: pypto.store %[[ROW]], %{{.*}}[%{{.*}}, %arg3] : !pypto.tile<bf16, [1, 1]>, memref<1x32xbf16>

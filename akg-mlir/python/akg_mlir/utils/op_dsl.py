@@ -1748,6 +1748,7 @@ def get_op_dsl_torch_mlir():
         "Torch.aten.le.tensor": torch_le_tensor_str,
         "Torch.aten.gt.scalar": torch_gt_scalar_str,
         "Torch.aten.ge.scalar": torch_ge_scalar_str,
+        "Torch.aten.ge.tensor": greater_equal_str,
         "Torch.aten.where.self": torch_where_self_str,
         "Torch.aten.exp": torch_exp_str,
         "Torch.aten.log": torch_log_str,

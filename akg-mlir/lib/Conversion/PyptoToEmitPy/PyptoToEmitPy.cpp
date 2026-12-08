@@ -1200,11 +1200,7 @@ static Attribute shapeListArg(bool staticList, ArrayRef<int64_t> shape, ValueRan
   return buildOffsetsArg(rewriter, extents, operands);
 }
 
-static bool isIdentityFillPadView(pypto::ReshapeOp op, ArrayRef<int64_t> shape) {
-  if (shape.size() != 2 || op.getSource().getType() != op.getResult().getType() ||
-      !op.getSource().getDefiningOp<pypto::FillPadExpandOp>() || llvm::any_of(shape, ShapedType::isDynamic))
-    return false;
-  ValueRange extents = op.getExtents();
+static bool matchesStaticShape(ValueRange extents, ArrayRef<int64_t> shape) {
   if (extents.empty()) return true;
   if (extents.size() != shape.size()) return false;
   return llvm::all_of(llvm::zip(extents, shape), [](auto dim) {
@@ -1212,6 +1208,23 @@ static bool isIdentityFillPadView(pypto::ReshapeOp op, ArrayRef<int64_t> shape) 
     auto constant = extent.template getDefiningOp<arith::ConstantIndexOp>();
     return constant && constant.value() == bound;
   });
+}
+
+static bool isIdentityTileView(pypto::ReshapeOp op, ArrayRef<int64_t> shape) {
+  return shape.size() == 2 && op.getSource().getType() == op.getResult().getType() &&
+         !llvm::any_of(shape, ShapedType::isDynamic) && matchesStaticShape(op.getExtents(), shape);
+}
+
+static bool isFreshFullTileView(pypto::ReshapeOp op, Value source, ArrayRef<int64_t> shape) {
+  auto full = op.getSource().getDefiningOp<pypto::TileFullOp>();
+  auto allocation = source.getDefiningOp<emitpy::CallOpaqueOp>();
+  return allocation && allocation.getCallee() == "pl.tile.full" && full &&
+         full->getBlock() == op->getBlock() && full->hasOneUse() &&
+         matchesStaticShape(full.getExtents(), shape);
+}
+
+static bool needsRankTwoSlice(pypto::ReshapeOp op, ArrayRef<int64_t> shape) {
+  return shape.size() == 1 && (op->getParentOfType<pypto::SpmdOp>() || op->getParentOfType<emitpy::SpmdScopeOp>());
 }
 
 /// Rewrites `pypto.reshape` into `pl.reshape(src, [shape])`. Handles both
@@ -1251,8 +1264,8 @@ class ReshapeOpPattern : public OpConversionPattern<pypto::ReshapeOp> {
     // spelling; a `?` extent cannot be spelled as an annotation, and the
     // Python translator accepts the source type for call_opaque results
     // (as it does for dynamic loads).
-    Attribute shapeArg = shapeListArg(!dynamic && adaptor.getExtents().empty(), shape, adaptor.getExtents(),
-                                      operands, rewriter);
+    bool staticShapeList = !dynamic && adaptor.getExtents().empty();
+    Attribute shapeArg = shapeListArg(staticShapeList, shape, adaptor.getExtents(), operands, rewriter);
     SmallVector<Attribute> args{rewriter.getIndexAttr(0), shapeArg};
     SmallVector<Attribute> keywords{rewriter.getStringAttr(""), rewriter.getStringAttr("")};
     if (adaptor.getValidExtents().empty()) {
@@ -1269,9 +1282,7 @@ class ReshapeOpPattern : public OpConversionPattern<pypto::ReshapeOp> {
     // form that satisfies both. Inside an SPMD scope, sandwich the slice
     // between reshapes ([N] -> [1, N] -> slice -> [N]); out-of-core
     // kernels keep the plain rank-1 slice, which the runtime accepts.
-    bool inCoreRankOne = shape.size() == 1 &&
-                         (op->getParentOfType<pypto::SpmdOp>() ||
-                          op->getParentOfType<emitpy::SpmdScopeOp>());
+    bool inCoreRankOne = needsRankTwoSlice(op, shape);
     SmallVector<int64_t> sliceShape = shape;
     Attribute firstShapeArg = shapeArg;
     Type sliceResultType = resultType;
@@ -1285,7 +1296,16 @@ class ReshapeOpPattern : public OpConversionPattern<pypto::ReshapeOp> {
           pypto::TileType::get(getElementTypeOrSelf(op.getResult().getType()), sliceShape));
     }
     Value sliceSource = adaptor.getSource();
-    if (!isIdentityFillPadView(op, shape)) {
+    bool identity = isIdentityTileView(op, shape);
+    if (identity && isFreshFullTileView(op, sliceSource, shape)) {
+      // A fresh full owns its buffer. Narrow it in place so its valid dimensions
+      // use the same runtime representation as a TSEL destination.
+      rewriter.replaceOpWithNewOp<emitpy::CallOpaqueOp>(
+          op, resultType, "pl.set_validshape",
+          ValueRange{sliceSource, adaptor.getValidExtents()[0], adaptor.getValidExtents()[1]});
+      return success();
+    }
+    if (!(identity && op.getSource().getDefiningOp<pypto::FillPadExpandOp>())) {
       sliceSource =
         rewriter
           .create<emitpy::CallOpaqueOp>(op.getLoc(), sliceResultType, "pl.reshape", ValueRange(operands),
@@ -1304,7 +1324,7 @@ class ReshapeOpPattern : public OpConversionPattern<pypto::ReshapeOp> {
     // Same rule as the opening reshape: the slice window must carry the
     // physical extent of every dimension, so it can narrow the padded
     // allocation back down to the valid region.
-    Attribute windowArg = shapeListArg(!dynamic && adaptor.getExtents().empty(), sliceShape, adaptor.getExtents(),
+    Attribute windowArg = shapeListArg(staticShapeList, sliceShape, adaptor.getExtents(),
                                        sliceOperands, rewriter);
     if (inCoreRankOne) {
       windowArg = prependLeadingUnit(rewriter, windowArg);
