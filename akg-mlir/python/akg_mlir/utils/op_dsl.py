@@ -1556,13 +1556,9 @@ def torch_ge_scalar_str(inputs, output, attr):
 
 
 def torch_where_self_str(inputs, output, attr):
-    """gen torch where self string"""
-    return (
-        f"{output[0]['tensor_name']} = np.where("
-        f"{format_py_value(get_input(inputs[0][0]))}, "
-        f"{format_py_value(get_input(inputs[1][0]))}, "
-        f"{format_py_value(get_input(inputs[2][0]))})"
-    )
+    """Use the tensor operands so literal branches retain their declared dtype."""
+    condition, true_value, false_value = (operand[0]['tensor_name'] for operand in inputs)
+    return f"{output[0]['tensor_name']} = np.where({condition}, {true_value}, {false_value})"
 
 
 def torch_exp_str(inputs, output, attr):
