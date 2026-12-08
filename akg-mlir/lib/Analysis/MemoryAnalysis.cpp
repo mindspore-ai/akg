@@ -3787,20 +3787,12 @@ bool MemoryPeakEstimator::recordSingletonBroadcastBuffers(OpRecord &consumer, in
 }
 
 // VectorToPypto broadcasts the numeric lhs of a singleton comparison and
-// rebuilds the packed predicate at the select width. An i8-to-float zero
-// test is canonicalized back to an integer comparison before vectorization.
+// rebuilds the packed predicate at the select width. The Vec targets disable
+// CmpFIntToFPConst, so a cast on the lhs also determines the broadcast dtype.
 static Value singletonMaskInput(Value condition) {
   Operation *cmp = condition.getDefiningOp();
   if (!isa_and_nonnull<arith::CmpIOp, arith::CmpFOp>(cmp) || !isConstantSsaValue(cmp->getOperand(1))) return {};
-  Value lhs = cmp->getOperand(0);
-  auto cmpf = dyn_cast<arith::CmpFOp>(cmp);
-  Operation *toFloat = lhs.getDefiningOp();
-  if (cmpf && isa_and_nonnull<arith::UIToFPOp, arith::SIToFPOp>(toFloat) &&
-      toFloat->getOperand(0).getType().isInteger(8) &&
-      (cmpf.getPredicate() == arith::CmpFPredicate::ONE || cmpf.getPredicate() == arith::CmpFPredicate::OEQ) &&
-      matchPattern(cmpf.getRhs(), m_AnyZeroFloat()))
-    return toFloat->getOperand(0);
-  return lhs;
+  return cmp->getOperand(0);
 }
 
 void MemoryPeakEstimator::recordArithmeticBroadcasts(OpRecord &rec, llvm::DenseMap<Value, int64_t> &alignments) {

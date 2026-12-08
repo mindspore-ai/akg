@@ -918,14 +918,38 @@ static std::optional<APInt> nonFiniteTileBits(StringRef text, Type elementType) 
 
 // A non-finite select literal materializes a full tile. Keep a single-use
 // splat in its consuming loop so main and tail tiles can reuse Vec storage.
-static void sinkSelectSplat(pypto::TileFullOp full) {
-  if (!full->hasOneUse()) return;
+static bool sinkSelectSplat(pypto::TileFullOp full) {
+  if (!full->hasOneUse()) return false;
   Operation *user = *full->getUsers().begin();
   if (!isa<pypto::SelectOp>(user) || !full->getBlock()->findAncestorOpInBlock(*user) ||
       full->getBlock() == user->getBlock())
-    return;
+    return false;
   auto tile = dyn_cast<pypto::TileType>(full.getResult().getType());
-  if (tile && nonFiniteTileBits(full.getValue(), tile.getElementType())) full->moveBefore(user);
+  if (!tile || !nonFiniteTileBits(full.getValue(), tile.getElementType())) return false;
+  full->moveBefore(user);
+  return true;
+}
+
+// Place a full tile just before its consuming range. This separates main
+// and tail lifetimes while keeping the fill outside the consuming loop.
+static void placeLoopSplats(func::FuncOp func) {
+  SmallVector<pypto::TileFullOp> splats;
+  func.walk([&](pypto::TileFullOp full) { splats.push_back(full); });
+  for (auto full : splats) {
+    if (sinkSelectSplat(full) || full->use_empty()) continue;
+    auto users = full->getUsers();
+    Block *body = (*users.begin())->getBlock();
+    if (!llvm::all_of(users, [body](Operation *user) { return user->getBlock() == body; })) {
+      continue;
+    }
+    Operation *range = body->getParentOp();
+    if (!isa<pypto::RangeOp>(range)) continue;
+    Operation *ancestor = range;
+    while (ancestor->getBlock() != full->getBlock() && isa_and_nonnull<pypto::RangeOp>(ancestor->getParentOp())) {
+      ancestor = ancestor->getParentOp();
+    }
+    if (ancestor->getBlock() == full->getBlock() && full->isBeforeInBlock(ancestor)) full->moveBefore(range);
+  }
 }
 
 class TileFullOpPattern : public OpConversionPattern<pypto::TileFullOp> {
@@ -1901,7 +1925,7 @@ struct ConvertPyptoToEmitPyPass : impl::ConvertPyptoToEmitPyBase<ConvertPyptoToE
 
   void runOnOperation() override {
     func::FuncOp funcOp = getOperation();
-    funcOp.walk(sinkSelectSplat);
+    placeLoopSplats(funcOp);
     SmallVector<Type> originalInputs(funcOp.getArgumentTypes());
     PyptoToEmitPyTypeConverter typeConverter;
     ConversionTarget target(getContext());
