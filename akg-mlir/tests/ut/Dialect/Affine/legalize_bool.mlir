@@ -92,3 +92,21 @@ func.func @Fused_Mul_IsFinite_split(%arg0: memref<16xbf16>, %arg1: memref<1xbf16
   }
   return %arg2, %arg3 : memref<16xbf16>, memref<16xi1>
 }
+
+// CHECK-LABEL: func.func @return_allocated_bool(
+// CHECK-SAME: -> memref<4xi8>
+// CHECK: %[[BUF:.*]] = memref.alloc() {alignment = 64 : i64} : memref<4xi8>
+// CHECK: %[[CMP:.*]] = arith.cmpi sgt,
+// CHECK: %[[HALF:.*]] = arith.uitofp %[[CMP]] : i1 to f16
+// CHECK: %[[BYTE:.*]] = arith.fptoui %[[HALF]] : f16 to i8
+// CHECK: affine.store %[[BYTE]], %[[BUF]]
+// CHECK: return %[[BUF]] : memref<4xi8>
+func.func @return_allocated_bool(%arg: i64) -> memref<4xi1> {
+  %zero = arith.constant 0 : i64
+  %buf = memref.alloc() {alignment = 64 : i64} : memref<4xi1>
+  affine.for %i = 0 to 4 {
+    %cmp = arith.cmpi sgt, %arg, %zero : i64
+    affine.store %cmp, %buf[%i] : memref<4xi1>
+  }
+  return %buf : memref<4xi1>
+}

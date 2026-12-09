@@ -11,7 +11,7 @@ func.func @test_fp8_e4m3fn(%arg0 : !npuvector<1x32xf32>, %arg1 : memref<1x32xf8E
   // CHECK: emitpy.call_opaque "pl.store"(%[[NARROW]], %arg1)
   // CHECK: %[[WIDE:.*]] = emitpy.call_opaque "pl.cast"(%[[NARROW]]) {{.*}}"pl.FP32"
   // CHECK: emitpy.call_opaque "pl.store"(%[[WIDE]], %arg2)
-  // CHECK: %[[ZERO:.*]] = emitpy.call_opaque "pl.tile.full"() {{.*}}"pl.FP8E4M3FN"{{.*}}"0.0"
+  // CHECK: %[[ZERO:.*]] = emitpy.call_opaque "pl.tile.full"() {{.*}}"pl.FP8E4M3FN"{{.*}}"pl.const(0.0, pl.FP8E4M3FN)"
   // CHECK: emitpy.call_opaque "pl.store"(%[[ZERO]], %arg3)
   // PYPTO-LABEL: func.func @test_fp8_e4m3fn(
   // PYPTO: pypto.constant "0.0" : f8E4M3FN
@@ -42,7 +42,7 @@ func.func @test_fp8_e5m2(%arg0 : !npuvector<1x32xf32>, %arg1 : memref<1x32xf8E5M
   // CHECK: emitpy.call_opaque "pl.store"(%[[NARROW]], %arg1)
   // CHECK: %[[WIDE:.*]] = emitpy.call_opaque "pl.cast"(%[[NARROW]]) {{.*}}"pl.FP32"
   // CHECK: emitpy.call_opaque "pl.store"(%[[WIDE]], %arg2)
-  // CHECK: %[[ZERO:.*]] = emitpy.call_opaque "pl.tile.full"() {{.*}}"pl.FP8E5M2"{{.*}}"0.0"
+  // CHECK: %[[ZERO:.*]] = emitpy.call_opaque "pl.tile.full"() {{.*}}"pl.FP8E5M2"{{.*}}"pl.const(0.0, pl.FP8E5M2)"
   // CHECK: emitpy.call_opaque "pl.store"(%[[ZERO]], %arg3)
   // PYPTO-LABEL: func.func @test_fp8_e5m2(
   // PYPTO: pypto.constant "0.0" : f8E5M2
@@ -970,8 +970,8 @@ func.func @test_padded_cmp_narrow_cast(%arg0 : memref<1x6xf32>, %arg1 : memref<1
   // CHECK-LABEL: func.func @test_padded_cmp_narrow_cast(
   // CHECK: emitpy.call_opaque "pl.tile.select"{{.*}} -> !emitpy.opaque<"pl.Tile{{\[\[2, 6\], pl\.INT32\]}}">
   // CHECK: emitpy.call_opaque "pl.store"({{.*}}, %arg2)
-  // CHECK: emitpy.call_opaque "pl.tile.full"() {args = [#emitpy.opaque<"[2, 8]">, #emitpy.opaque<"pl.INT32">, #emitpy.opaque<"1">]
-  // CHECK: emitpy.call_opaque "pl.tile.full"() {args = [#emitpy.opaque<"[2, 8]">, #emitpy.opaque<"pl.INT32">, #emitpy.opaque<"0">]
+  // CHECK: emitpy.call_opaque "pl.tile.full"() {args = [#emitpy.opaque<"[2, 8]">, #emitpy.opaque<"pl.INT32">, #emitpy.opaque<"pl.const(1, pl.INT32)">]
+  // CHECK: emitpy.call_opaque "pl.tile.full"() {args = [#emitpy.opaque<"[2, 8]">, #emitpy.opaque<"pl.INT32">, #emitpy.opaque<"pl.const(0, pl.INT32)">]
   // CHECK: emitpy.call_opaque "pl.store"({{.*}}, %arg4)
 
   %c0 = arith.constant 0 : index

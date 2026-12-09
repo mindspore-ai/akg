@@ -206,3 +206,16 @@ func.func @test_int_ext_default(%arg0: i8, %arg1: i1) -> (i32, i32, i32, i32) {
   %3 = arith.extsi %arg1 : i1 to i32
   return %0, %1, %2, %3 : i32, i32, i32, i32
 }
+
+
+// CHECK-LABEL: func.func @test_i8_to_f32(%arg0: i8) -> f32 {
+// CHECK:         %[[UF16:.*]] = arith.uitofp %arg0 : i8 to f16
+// CHECK:         %[[UF32:.*]] = arith.extf %[[UF16]] : f16 to f32
+// CHECK:         %[[SF16:.*]] = arith.sitofp %arg0 : i8 to f16
+// CHECK:         %[[SF32:.*]] = arith.extf %[[SF16]] : f16 to f32
+func.func @test_i8_to_f32(%arg0: i8) -> f32 {
+  %0 = arith.uitofp %arg0 : i8 to f32
+  %1 = arith.sitofp %arg0 : i8 to f32
+  %2 = arith.addf %0, %1 : f32
+  return %2 : f32
+}

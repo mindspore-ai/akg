@@ -345,6 +345,29 @@ struct ExtFOpPattern : public OpRewritePattern<arith::ExtFOp> {
   }
 };
 
+// The Ascend backend does not support scalar i8-to-f32 conversion directly.
+// Route both signed and unsigned conversions through f16, which exactly
+// represents every i8 value and is supported by the backend conversion path.
+template <typename IntToFPOp>
+struct I8ToF32Pattern final : public OpRewritePattern<IntToFPOp> {
+  explicit I8ToF32Pattern(MLIRContext *context, PatternBenefit benefit = 4)
+      : OpRewritePattern<IntToFPOp>(context, benefit) {}
+
+  LogicalResult matchAndRewrite(IntToFPOp op, PatternRewriter &rewriter) const override {
+    auto inputType = dyn_cast<IntegerType>(op.getIn().getType());
+    auto resultType = dyn_cast<Float32Type>(op.getResult().getType());
+    if (!inputType || inputType.getWidth() != kI8BitWidth || !resultType) {
+      return failure();
+    }
+
+    Location loc = op.getLoc();
+    Value f16 = rewriter.create<IntToFPOp>(loc, rewriter.getF16Type(), op.getIn());
+    Value f32 = rewriter.create<arith::ExtFOp>(loc, rewriter.getF32Type(), f16);
+    rewriter.replaceOp(op, f32);
+    return success();
+  }
+};
+
 // Share the FP16 bridge for i8 -> i64 and A2/A3 PyPTO i1/i8 -> i32.
 template <typename ExtOp>
 struct ExtIOpPattern : public OpRewritePattern<ExtOp> {
@@ -718,6 +741,7 @@ class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTyp
     patterns.add<LoadBF16ToF32Pattern<memref::LoadOp, memref::StoreOp>>(context);
     patterns.add<StoreWideFPToBF16Pattern<memref::StoreOp>>(context);
     patterns.add<ExtFOpPattern>(context);
+    patterns.add<I8ToF32Pattern<arith::SIToFPOp>, I8ToF32Pattern<arith::UIToFPOp>>(context);
     const auto *hardwareConfig = akg::findHardwareConfig(arch);
     const bool enableIntegerCompareLegalization = hardwareConfig && !hardwareConfig->isRegBasedArch;
     patterns.add<ExtIOpPattern<arith::ExtSIOp>, ExtIOpPattern<arith::ExtUIOp>>(
