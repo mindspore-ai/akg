@@ -4127,10 +4127,21 @@ bool isSmallShapeBand(const NpuBandContext &ctx, const NpuModelGraphPtr &graph) 
                                                      : ctx.graphTemplate == GraphTemplate::PURE_ELEM;
 }
 
+void initLimitedCoreVectorMask(const NpuBandContext &ctx, BandTilePlan &plan, int64_t targetCores) {
+  plan.multiVecAxisMask.assign(ctx.axes.size(), true);
+  // Keep outer loops scalar so PTO broadcasts stay within a two-dimensional vector tile.
+  constexpr size_t kMaxBroadcastVectorRank = 2;
+  if (targetCores > 0 && ctx.enablePto && ctx.graphTemplate == GraphTemplate::BROADCAST_OP &&
+      ctx.axes.size() > kMaxBroadcastVectorRank) {
+    std::fill(plan.multiVecAxisMask.begin(), plan.multiVecAxisMask.end() - kMaxBroadcastVectorRank, false);
+  }
+}
+
 bool tryBuildLimitedCoreTile(const NpuBandContext &ctx, BandTilePlan &plan, int64_t targetCores) {
   initWholeBandPlan(ctx, plan);
   alignPlanTiles(ctx, plan);
   SmallVector<int64_t, kSmallVectorSizeSix> axisTiles(plan.innerTiles.begin(), plan.innerTiles.end());
+  initLimitedCoreVectorMask(ctx, plan, targetCores);
   for (size_t i = 0; i < ctx.extents.size(); ++i) {
     if (isReductionAxis(ctx.axes[i]) || ctx.extents[i] == 1) {
       continue;
@@ -4143,13 +4154,15 @@ bool tryBuildLimitedCoreTile(const NpuBandContext &ctx, BandTilePlan &plan, int6
       if (targetCores) axisTiles[i] = targetCoreTile;
       plan.outerTiles[i] = saturateToTileValue(targetCoreTile);
       plan.innerTiles[i] = plan.outerTiles[i];
+      if (targetCores > 0 && i + 1 < ctx.axes.size() && plan.innerTiles[i] == 1) {
+        plan.multiVecAxisMask[i] = false;
+      }
       break;
     }
   }
   if (!fitsVectorUb(ctx, axisTiles)) {
     return false;
   }
-  plan.multiVecAxisMask.assign(ctx.axes.size(), true);
   plan.usesMultiVecScheme = true;
   plan.preserveWholeBandTiles = true;
   return true;
