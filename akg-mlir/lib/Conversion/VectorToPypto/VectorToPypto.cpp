@@ -1213,6 +1213,19 @@ class CastToPyptoPattern : public OpConversionPattern<SourceOp> {
     } else if constexpr (std::is_same_v<SourceOp, npuvector::FPToSIOp>) {
       castOp.setModeAttr(rewriter.getStringAttr("trunc"));
     }
+    constexpr bool isFpToIntCast = std::is_same_v<SourceOp, arith::FPToSIOp> ||
+                                   std::is_same_v<SourceOp, arith::FPToUIOp> ||
+                                   std::is_same_v<SourceOp, npuvector::FPToSIOp> ||
+                                   std::is_same_v<SourceOp, npuvector::FPToUIOp>;
+    if constexpr (isFpToIntCast) {
+      // arith fptosi/fptoui leaves out-of-range values undefined, so
+      // non-saturating bit truncation is a legal refinement. The i32 -> i8
+      // legalization relies on it: masked [0, 255] values must not clamp.
+      auto elemTy = dyn_cast<IntegerType>(getElementTypeOrSelf(resultType));
+      if (elemTy && elemTy.getWidth() == 8) {
+        castOp.setSaturationModeAttr(rewriter.getStringAttr("off"));
+      }
+    }
     return success();
   }
 };

@@ -305,11 +305,52 @@ struct TruncFOpPattern : public OpRewritePattern<arith::TruncFOp> {
   }
 };
 
+// `extui(trunci(x))` keeps the low bits of `x`, so fold it into a wide-domain
+// mask: the narrowing hop would otherwise saturate and destroy the low bits.
+struct ExtUIOfTruncIOpPattern : public OpRewritePattern<arith::ExtUIOp> {
+  explicit ExtUIOfTruncIOpPattern(MLIRContext *context, PatternBenefit benefit = 5)
+      : OpRewritePattern<arith::ExtUIOp>(context, benefit) {}
+
+  LogicalResult matchAndRewrite(arith::ExtUIOp extOp, PatternRewriter &rewriter) const override {
+    Value narrow = extOp.getIn();
+    auto narrowTy = dyn_cast<IntegerType>(narrow.getType());
+    auto resultTy = dyn_cast<IntegerType>(extOp.getResult().getType());
+    auto truncOp = narrow.getDefiningOp<arith::TruncIOp>();
+    // Uses are rewritten independently, so a shared narrowing value keeps its
+    // remaining users intact.
+    if (!truncOp || !narrowTy || !resultTy) {
+      return failure();
+    }
+    auto wideTy = dyn_cast<IntegerType>(truncOp.getIn().getType());
+    if (!wideTy || wideTy.getWidth() <= narrowTy.getWidth() ||
+        resultTy.getWidth() < wideTy.getWidth()) {
+      return failure();
+    }
+    // The masked value fits the result width, so no narrowing hop remains.
+    APInt mask = APInt::getLowBitsSet(wideTy.getWidth(), narrowTy.getWidth());
+    Value maskValue = rewriter.create<arith::ConstantOp>(
+        extOp.getLoc(), rewriter.getIntegerAttr(wideTy, mask));
+    Value masked = rewriter.create<arith::AndIOp>(extOp.getLoc(), truncOp.getIn(), maskValue);
+    if (resultTy.getWidth() == wideTy.getWidth()) {
+      rewriter.replaceOp(extOp, masked);
+    } else {
+      rewriter.replaceOpWithNewOp<arith::ExtUIOp>(extOp, resultTy, masked);
+    }
+    return success();
+  }
+};
+
 struct TruncIOpPattern : public OpRewritePattern<arith::TruncIOp> {
-  explicit TruncIOpPattern(MLIRContext *context, PatternBenefit benefit = 2)
-      : OpRewritePattern<arith::TruncIOp>(context, benefit) {}
+  explicit TruncIOpPattern(MLIRContext *context, bool bridgeI32ToI8 = true, PatternBenefit benefit = 2)
+      : OpRewritePattern<arith::TruncIOp>(context, benefit), bridgeI32ToI8(bridgeI32ToI8) {}
+
+  bool bridgeI32ToI8;
   LogicalResult matchAndRewrite(arith::TruncIOp truncOp, PatternRewriter &rewriter) const override {
     Value value = truncOp.getIn();
+    if (truncOp->use_empty()) {
+      rewriter.eraseOp(truncOp);
+      return success();
+    }
     if (value.getType() == truncOp.getResult().getType()) {
       rewriter.replaceOp(truncOp, value);
       return success();
@@ -328,7 +369,33 @@ struct TruncIOpPattern : public OpRewritePattern<arith::TruncIOp> {
       rewriter.replaceOpWithNewOp<arith::ConstantOp>(truncOp, resIntTy, rewriter.getIntegerAttr(resIntTy, truncated));
       return success();
     }
-    return failure();
+    // Bare i32 -> i8 truncation: mask to [0, 255] (exact through the FP16
+    // bridge), then narrow non-saturating — CastToPyptoPattern pins
+    // saturation_mode="off" for 8-bit fptosi/fptoui — which is the identity
+    // on that range and keeps the x & 0xFF bit pattern.
+    // Reg-based targets convert i32 -> i8 natively; keep trunci as is.
+    if (!bridgeI32ToI8) {
+      return failure();
+    }
+    auto srcIntTy = dyn_cast<IntegerType>(value.getType());
+    auto resIntTy = dyn_cast<IntegerType>(truncOp.getResult().getType());
+    if (!srcIntTy || !resIntTy || srcIntTy.getWidth() != kI32BitWidth ||
+        resIntTy.getWidth() != kI8BitWidth) {
+      return failure();
+    }
+    // Let ExtUIOfTruncIOpPattern fold extui pairs first; other users
+    // (including compares) consume the exact materialized i8.
+    if (llvm::any_of(truncOp->getUsers(), [](Operation *user) {
+          return isa<arith::ExtUIOp>(user);
+        })) {
+      return failure();
+    }
+    Location loc = truncOp.getLoc();
+    Value mask = rewriter.create<arith::ConstantIntOp>(loc, 0xFF, kI32BitWidth);
+    Value low = rewriter.create<arith::AndIOp>(loc, value, mask);
+    Value half = rewriter.create<arith::SIToFPOp>(loc, rewriter.getF16Type(), low);
+    rewriter.replaceOpWithNewOp<arith::FPToSIOp>(truncOp, resIntTy, half);
+    return success();
   }
 };
 
@@ -368,7 +435,7 @@ struct I8ToF32Pattern final : public OpRewritePattern<IntToFPOp> {
   }
 };
 
-// Share the FP16 bridge for i8 -> i64 and A2/A3 PyPTO i1/i8 -> i32.
+// Share the FP16 bridge for i8 -> i64 and non-reg-based i1/i8 -> i32.
 template <typename ExtOp>
 struct ExtIOpPattern : public OpRewritePattern<ExtOp> {
   bool bridgeToI32;
@@ -677,43 +744,14 @@ class LegalizeIntegerComparePattern : public OpRewritePattern<arith::CmpIOp> {
 
 class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTypeForAscend> {
  public:
-  explicit LegalizeTypeForAscend(bool enableI64ToI32_ = false, bool allowIntCmp_ = false,
-                                 const std::string &arch_ = "") {
+  explicit LegalizeTypeForAscend(bool enableI64ToI32_ = false, const std::string &arch_ = "") {
     enableI64ToI32 = enableI64ToI32_;
-    allowIntCmp = allowIntCmp_;
     arch = arch_;
   }
 
   void runOnOperation() override {
     func::FuncOp func = getOperation();
     MLIRContext *context = &getContext();
-
-    // Pre-check: reject unsupported CmpIOp before pattern matching. The
-    // legacy backends only compare eq/ne on i32/i64; the emitpypto backend
-    // lowers tile cmpi with every integer predicate, so `allowIntCmp`
-    // lets those comparisons flow through untouched instead of failing
-    // the kernel here.
-    bool hasUnsupportedOp = false;
-    if (!allowIntCmp) {
-      func.walk([&](arith::CmpIOp cmpOp) {
-        auto inTy = cmpOp.getLhs().getType();
-        auto pre = cmpOp.getPredicate();
-        if (pre != arith::CmpIPredicate::eq && pre != arith::CmpIPredicate::ne) {
-          if (auto intTy = dyn_cast<IntegerType>(inTy)) {
-            if (intTy.getWidth() >= kI32BitWidth) {
-              emitError(cmpOp.getLoc()) << "arith::CmpIOp not support i32 or i64 integer in ascend.";
-              hasUnsupportedOp = true;
-              return WalkResult::interrupt();
-            }
-          }
-        }
-        return WalkResult::advance();
-      });
-    }
-    if (hasUnsupportedOp) {
-      signalPassFailure();
-      return;
-    }
 
     RewritePatternSet patterns(context);
 
@@ -743,9 +781,17 @@ class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTyp
     patterns.add<ExtFOpPattern>(context);
     patterns.add<I8ToF32Pattern<arith::SIToFPOp>, I8ToF32Pattern<arith::UIToFPOp>>(context);
     const auto *hardwareConfig = akg::findHardwareConfig(arch);
-    const bool enableIntegerCompareLegalization = hardwareConfig && !hardwareConfig->isRegBasedArch;
-    patterns.add<ExtIOpPattern<arith::ExtSIOp>, ExtIOpPattern<arith::ExtUIOp>>(
-      context, allowIntCmp && enableIntegerCompareLegalization);
+    const bool regBasedArch = hardwareConfig && hardwareConfig->isRegBasedArch;
+    patterns.add<ExtIOpPattern<arith::ExtSIOp>, ExtIOpPattern<arith::ExtUIOp>>(context, !regBasedArch);
+    // The mask fold, the FP16-bridge narrowing and the compare widening only
+    // apply to non-reg-based targets; reg-based targets convert i32 <-> i8 natively.
+    if (!regBasedArch) {
+      patterns.add<ExtUIOfTruncIOpPattern>(context);
+      patterns.add<LegalizeIntegerComparePattern>(context);
+    }
+    // TruncIOpPattern also legalizes bare i32 -> i8 truncation away from the
+    // saturating narrowing cast, so it must run in every mode, not only I64.
+    patterns.add<TruncIOpPattern>(context, !regBasedArch);
     patterns.add<TruncFOpPattern>(context);
     patterns.add<BitcastOpPattern>(context);
     patterns.add<LegalizeBF16RewritePattern>(context, typeConverter, enableI64ToI32);
@@ -756,11 +802,6 @@ class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTyp
       patterns.add<AffineForI64ToI32Pattern>(context);
       patterns.add<LoadI64ToI32Pattern<memref::LoadOp, memref::StoreOp>>(context);
       patterns.add<StoreI64ToI32Pattern<memref::StoreOp>>(context);
-      patterns.add<TruncIOpPattern>(context);
-    }
-
-    if (enableIntegerCompareLegalization) {
-      patterns.add<LegalizeIntegerComparePattern>(context);
     }
 
     GreedyRewriteConfig config;
@@ -774,8 +815,8 @@ class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTyp
 };
 
 }  // namespace
-std::unique_ptr<OperationPass<func::FuncOp>> createLegalizeTypeForAscendPass(bool enableI64ToI32, bool allowIntCmp,
+std::unique_ptr<OperationPass<func::FuncOp>> createLegalizeTypeForAscendPass(bool enableI64ToI32,
                                                                              const std::string &arch) {
-  return std::make_unique<LegalizeTypeForAscend>(enableI64ToI32, allowIntCmp, arch);
+  return std::make_unique<LegalizeTypeForAscend>(enableI64ToI32, arch);
 }
 }  // namespace mlir

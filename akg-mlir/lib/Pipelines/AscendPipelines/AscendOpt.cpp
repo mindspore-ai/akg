@@ -290,11 +290,7 @@ void createAscendOptPipelineImpl(OpPassManager &pm, const AscendOptPipelineOptio
     fusionPM.addPass(createAffineIteratorConversionPass());
     fusionPM.addPass(createStoreLoadElimPass());
     fusionPM.addPass(createLegalizeBoolPass());
-    // The pypto backend lowers tile integer comparisons natively, so the
-    // legacy i32/i64 cmpi guard in the type legalization must stand down
-    // when emitpypto is on.
-    fusionPM.addPass(createLegalizeTypeForAscendPass(options.optLevel >= kLegalizeTypeOptLevel, options.enableEmitPypto,
-                                                     options.arch));
+    fusionPM.addPass(createLegalizeTypeForAscendPass(options.optLevel >= kLegalizeTypeOptLevel, options.arch));
     // The pypto backend keeps math.rsqrt (first-class pypto.rsqrt); the
     // 1/sqrt expansion only serves the HIVM lowering.
     fusionPM.addPass(createNormalizePass(!options.enableEmitPypto));
