@@ -289,6 +289,7 @@ void createAscendOptPipelineImpl(OpPassManager &pm, const AscendOptPipelineOptio
     fusionPM.addPass(createReductionSiblingRecomputePass());
     fusionPM.addPass(createAffineIteratorConversionPass());
     fusionPM.addPass(createStoreLoadElimPass());
+    fusionPM.addPass(createLegalizeBoolPass());
     // The pypto backend lowers tile integer comparisons natively, so the
     // legacy i32/i64 cmpi guard in the type legalization must stand down
     // when emitpypto is on.
@@ -300,8 +301,7 @@ void createAscendOptPipelineImpl(OpPassManager &pm, const AscendOptPipelineOptio
     fusionPM.addPass(createConvertAffineToSCFPass());
 
     pm.addPass(createAddOutParameterPass());
-    pm.addPass(createCanonicalizerPass());
-    pm.addPass(createLegalizeBoolPass());
+    addVectorCanonicalizerPass(pm, options.arch);
     // tiling
     pm.addPass(createNPUAutoTilingPass(options.arch, options.enableEmitPypto));
     pm.addPass(createAllocBufferShrinkPass());

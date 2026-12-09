@@ -999,8 +999,21 @@ class TileFullOpPattern : public OpConversionPattern<pypto::TileFullOp> {
     } else {
       shapeArg = buildOffsetsArg(rewriter, adaptor.getOperands(), fullOperands);
     }
+    // PTOAS requires the fill scalar type to match the tile element type.
+    // A bare Python literal would otherwise be inferred independently from
+    // the tile dtype, for example as FP32 for an FP16 tile.
+    std::string fillValue = op.getValue().str();
+    if (!StringRef(fillValue).starts_with("pl.const(")) {
+      // PyPTO preserves the Python literal kind when emitting arith.constant.
+      StringRef digits(fillValue);
+      if (digits.starts_with("-") || digits.starts_with("+")) digits = digits.drop_front();
+      if (isa<FloatType>(elementType) && !digits.empty() && digits.find_first_not_of("0123456789") == StringRef::npos) {
+        fillValue += ".0";
+      }
+      fillValue = "pl.const(" + fillValue + ", " + *dtype + ")";
+    }
     SmallVector<Attribute> args{shapeArg, rewriter.getAttr<emitpy::OpaqueAttr>(*dtype),
-                                rewriter.getAttr<emitpy::OpaqueAttr>(op.getValue())};
+                                rewriter.getAttr<emitpy::OpaqueAttr>(fillValue)};
     SmallVector<Attribute> keywords{rewriter.getStringAttr(""), rewriter.getStringAttr(""), rewriter.getStringAttr("")};
     if (auto bits = nonFiniteTileBits(op.getValue(), elementType)) {
       Type integer = rewriter.getIntegerType(bits->getBitWidth());

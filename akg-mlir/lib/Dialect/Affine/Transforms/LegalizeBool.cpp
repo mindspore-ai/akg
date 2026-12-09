@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <iterator>
 
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -286,21 +287,23 @@ struct ArithCmplPattern final : public OpRewritePattern<OpTy> {
   }
 };
 
-struct MemRefLoadPattern final : public OpRewritePattern<memref::LoadOp> {
-  using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(memref::LoadOp op, PatternRewriter &) const override {
-    auto m = dyn_cast<MemRefType>(op.getMemRef().getType());
-    if (!m || op.getType() == m.getElementType()) {
+template <typename LoadOpTy>
+struct LoadResultTypePattern final : public OpRewritePattern<LoadOpTy> {
+  using OpRewritePattern<LoadOpTy>::OpRewritePattern;
+  LogicalResult matchAndRewrite(LoadOpTy op, PatternRewriter &) const override {
+    auto memrefType = dyn_cast<MemRefType>(op.getMemRef().getType());
+    if (!memrefType || op.getType() == memrefType.getElementType()) {
       return failure();
     }
-    op.getResult().setType(m.getElementType());
+    op.getResult().setType(memrefType.getElementType());
     return success();
   }
 };
 
-struct MemRefStorePattern final : public OpRewritePattern<memref::StoreOp> {
-  using OpRewritePattern::OpRewritePattern;
-  LogicalResult matchAndRewrite(memref::StoreOp op, PatternRewriter &b) const override {
+template <typename StoreOpTy>
+struct BoolStorePattern final : public OpRewritePattern<StoreOpTy> {
+  using OpRewritePattern<StoreOpTy>::OpRewritePattern;
+  LogicalResult matchAndRewrite(StoreOpTy op, PatternRewriter &b) const override {
     auto m = dyn_cast<MemRefType>(op.getMemRef().getType());
     if (!m) {
       return failure();
@@ -362,9 +365,26 @@ struct LegalizeBoolPass : public impl::LegalizeBoolBase<LegalizeBoolPass> {
       return;
     }
 
+    // Retype the backing allocation before rewriting users of a returned buffer.
+    fn.walk([](func::ReturnOp ret) {
+      for (Value result : ret.getOperands()) {
+        while (isa_and_nonnull<memref::ExpandShapeOp, memref::CollapseShapeOp, memref::ReshapeOp, memref::SubViewOp>(
+          result.getDefiningOp())) {
+          result = result.getDefiningOp()->getOperand(0);
+        }
+        if (auto alloc = result.getDefiningOp<memref::AllocOp>()) {
+          if (alloc.getType().getElementType().isInteger(kBoolBitWidth)) {
+            result.setType(convertI1ElemToI8(alloc.getType()));
+          }
+        }
+      }
+    });
+
     MLIRContext *ctx = &getContext();
     RewritePatternSet p(ctx);
-    p.add<MemRefLoadPattern, MemRefStorePattern, ReturnPattern, MemRefReshapePattern<memref::ExpandShapeOp>,
+    p.add<LoadResultTypePattern<affine::AffineLoadOp>, LoadResultTypePattern<memref::LoadOp>,
+          BoolStorePattern<affine::AffineStoreOp>, BoolStorePattern<memref::StoreOp>, ReturnPattern,
+          MemRefReshapePattern<memref::ExpandShapeOp>,
           MemRefReshapePattern<memref::CollapseShapeOp>, MemRefReshapePattern<memref::ReshapeOp>,
           MemRefReshapePattern<memref::SubViewOp>, ArithSelectPattern<arith::SelectOp>, ArithCmplPattern<arith::CmpIOp>,
           ArithIntBinaryPattern<arith::AddIOp>, ArithIntBinaryPattern<arith::SubIOp>,

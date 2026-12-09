@@ -6,12 +6,12 @@ func.func @fp8_e4m3fn(%arg0 : !pypto.tile<f8E4M3FN, [1, 32]>) {
   // CHECK-LABEL: func.func @fp8_e4m3fn(
   // CHECK-SAME: %arg0: !emitpy.opaque<"pl.Tile{{[^\"]*}}pl.FP8E4M3FN
   // CHECK: emitpy.call_opaque "pl.const"() {{.*}}"1.0"{{.*}}"pl.FP8E4M3FN"
-  // CHECK: emitpy.call_opaque "pl.tile.full"() {{.*}}"[1, 32]"{{.*}}"pl.FP8E4M3FN"{{.*}}"0.0"
+  // CHECK: emitpy.call_opaque "pl.tile.full"() {{.*}}"[1, 32]"{{.*}}"pl.FP8E4M3FN"{{.*}}"pl.const(0.0, pl.FP8E4M3FN)"
   // CHECK: %[[WIDE:.*]] = emitpy.call_opaque "pl.cast"(%arg0) {{.*}}"pl.FP32"
   // CHECK: emitpy.call_opaque "pl.cast"(%[[WIDE]]) {{.*}}"pl.FP8E4M3FN"
   // PYTHON-LABEL: def fp8_e4m3fn(
   // PYTHON: pl.const(1.0, pl.FP8E4M3FN)
-  // PYTHON: pl.tile.full([1, 32], pl.FP8E4M3FN, 0.0)
+  // PYTHON: pl.tile.full([1, 32], pl.FP8E4M3FN, pl.const(0.0, pl.FP8E4M3FN))
   // PYTHON: [[WIDE:[a-zA-Z0-9_]+]] = pl.cast({{.*}}, pl.FP32)
   // PYTHON: pl.cast([[WIDE]], pl.FP8E4M3FN)
 
@@ -29,12 +29,12 @@ func.func @fp8_e5m2(%arg0 : !pypto.tile<f8E5M2, [1, 32]>) {
   // CHECK-LABEL: func.func @fp8_e5m2(
   // CHECK-SAME: %arg0: !emitpy.opaque<"pl.Tile{{[^\"]*}}pl.FP8E5M2
   // CHECK: emitpy.call_opaque "pl.const"() {{.*}}"1.0"{{.*}}"pl.FP8E5M2"
-  // CHECK: emitpy.call_opaque "pl.tile.full"() {{.*}}"[1, 32]"{{.*}}"pl.FP8E5M2"{{.*}}"0.0"
+  // CHECK: emitpy.call_opaque "pl.tile.full"() {{.*}}"[1, 32]"{{.*}}"pl.FP8E5M2"{{.*}}"pl.const(0.0, pl.FP8E5M2)"
   // CHECK: %[[WIDE:.*]] = emitpy.call_opaque "pl.cast"(%arg0) {{.*}}"pl.FP32"
   // CHECK: emitpy.call_opaque "pl.cast"(%[[WIDE]]) {{.*}}"pl.FP8E5M2"
   // PYTHON-LABEL: def fp8_e5m2(
   // PYTHON: pl.const(1.0, pl.FP8E5M2)
-  // PYTHON: pl.tile.full([1, 32], pl.FP8E5M2, 0.0)
+  // PYTHON: pl.tile.full([1, 32], pl.FP8E5M2, pl.const(0.0, pl.FP8E5M2))
   // PYTHON: [[WIDE:[a-zA-Z0-9_]+]] = pl.cast({{.*}}, pl.FP32)
   // PYTHON: pl.cast([[WIDE]], pl.FP8E5M2)
 
@@ -114,7 +114,7 @@ func.func @constants_and_allocs(%scalar_tile : !pypto.tile<f32, []>) {
   // CHECK: %[[C:.*]] = emitpy.call_opaque "pl.const"() {args = [#emitpy.opaque<"1.0">, #emitpy.opaque<"pl.FP32">], keyword_args = ["", ""]} : () -> f32
   // CHECK: %[[I:.*]] = emitpy.call_opaque "pl.const"() {args = [#emitpy.opaque<"42">, #emitpy.opaque<"pl.INT32">], keyword_args = ["", ""]} : () -> i32
   // Splat allocation takes shape and dtype from the result type.
-  // CHECK: %[[Z:.*]] = emitpy.call_opaque "pl.tile.full"() {args = [#emitpy.opaque<"[4, 8]">, #emitpy.opaque<"pl.FP32">, #emitpy.opaque<"0.0">], keyword_args = ["", "", ""]}
+  // CHECK: %[[Z:.*]] = emitpy.call_opaque "pl.tile.full"() {args = [#emitpy.opaque<"[4, 8]">, #emitpy.opaque<"pl.FP32">, #emitpy.opaque<"pl.const(0.0, pl.FP32)">], keyword_args = ["", "", ""]}
   // Scratch allocation carries the dtype/target_memory keywords.
   // CHECK: %[[T:.*]] = emitpy.call_opaque "pl.create_tile"() {args = [#emitpy.opaque<"[4, 8]">, #emitpy.opaque<"pl.FP32">, #emitpy.opaque<"pl.MemorySpace.Vec">], keyword_args = ["", "dtype", "target_memory"]}
   // CHECK: emitpy.call_opaque "pl.write"(%[[T]], %[[C]]) {args = [0 : index, #emitpy.opaque<"{{\[0, 0\]}}">, 1 : index], keyword_args = ["", "", ""]}
@@ -397,4 +397,15 @@ func.func @matmul_65x63(%a: tensor<65x63xf16>, %b: tensor<63x63xf16>) -> tensor<
   // PYTHON: return
   %r = pypto.matmul %a, %b : (tensor<65x63xf16>, tensor<63x63xf16>) -> tensor<65x63xf16>
   return %r : tensor<65x63xf16>
+}
+
+// PYTHON-LABEL: def typed_fill_literals(
+// PYTHON: pl.tile.full([2, 16], pl.FP16, pl.const(0.0, pl.FP16))
+// PYTHON: pl.tile.full([2, 16], pl.FP32, pl.const(-2.0, pl.FP32))
+// PYTHON: pl.tile.full([2, 16], pl.INT32, pl.const(0, pl.INT32))
+func.func @typed_fill_literals() {
+  %half = pypto.tile_full "0" : !pypto.tile<f16, [2, 16]>
+  %single = pypto.tile_full "-2" : !pypto.tile<f32, [2, 16]>
+  %integer = pypto.tile_full "0" : !pypto.tile<i32, [2, 16]>
+  return
 }
