@@ -5600,28 +5600,27 @@ static void sinkSingletonRead(npuvector::TransferReadOp read, Block &entry) {
 
 // Keep singleton loads inside the device region that consumes their tiles.
 static void sinkSingletonTransferReads(func::FuncOp funcOp) {
-  auto isTransferRead = [](Operation *user) { return isa<npuvector::TransferReadOp>(user); };
   for (BlockArgument arg : funcOp.getArguments()) {
-    auto type = dyn_cast<MemRefType>(arg.getType());
-    if (!type || !type.hasStaticShape() || type.getNumElements() != 1 ||
-        !llvm::all_of(arg.getUsers(), [&](Operation *user) {
-          if (auto collapse = dyn_cast<memref::CollapseShapeOp>(user)) {
-            return collapse.getResultType().getRank() == 0 &&
-                   llvm::all_of(collapse.getResult().getUsers(), isTransferRead);
-          }
-          return isTransferRead(user);
-        })) {
-      continue;
-    }
+    if (!isa<MemRefType>(arg.getType())) continue;
+    SmallVector<Value> views{arg};
     SmallVector<npuvector::TransferReadOp> reads;
-    for (Operation *user : arg.getUsers()) {
-      if (auto collapse = dyn_cast<memref::CollapseShapeOp>(user)) {
-        llvm::transform(collapse.getResult().getUsers(), std::back_inserter(reads),
-                        [](Operation *reader) { return cast<npuvector::TransferReadOp>(reader); });
-      } else {
-        reads.push_back(cast<npuvector::TransferReadOp>(user));
+    bool readOnly = true;
+    while (readOnly && !views.empty()) {
+      Value view = views.pop_back_val();
+      for (Operation *user : view.getUsers()) {
+        if (isa<memref::SubViewOp, memref::CollapseShapeOp>(user)) {
+          views.push_back(user->getResult(0));
+        } else if (auto read = dyn_cast<npuvector::TransferReadOp>(user)) {
+          auto type = cast<MemRefType>(view.getType());
+          if (type.hasStaticShape() && type.getNumElements() == 1) reads.push_back(read);
+        } else {
+          // An escaping or writable alias can invalidate the load after sinking.
+          readOnly = false;
+          break;
+        }
       }
     }
+    if (!readOnly) continue;
     for (auto read : reads) {
       sinkSingletonRead(read, funcOp.getBody().front());
     }
