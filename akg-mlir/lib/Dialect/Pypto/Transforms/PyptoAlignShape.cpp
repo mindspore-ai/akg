@@ -484,6 +484,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
   llvm::SmallPtrSet<Operation *, 16> reassociatedBroadcasts;
   llvm::SmallPtrSet<Operation *, 16> scalarRowStoreViews;
   llvm::SmallPtrSet<Operation *, 16> singleRowBroadcasts;
+  SmallVector<Operation *> rowBroadcastColumns;
   SmallVector<unsigned> parents;
   SmallVector<int64_t> bounds;
   SmallVector<std::pair<unsigned, int64_t>> requiredAlignments;
@@ -823,6 +824,8 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       return success();
     }
     unsigned axis = name.starts_with("pypto.row_") ? 0 : 1;
+    if (axis == 0 && cast<TileType>(vector.getType()).getShape().back() == 1)
+      rowBroadcastColumns.push_back(op);
     return join(axes[vector][axis], axes[result][axis]);
   }
 
@@ -902,12 +905,22 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       int64_t unit = allocationUnit(element);
       alignment[last] = std::max(alignment[last], unit);
       bool canRound = !isa<pypto::TileFullOp>(op) || type.hasStaticShape();
-      if (canRound && type.getShape().back() > 0 && type.getShape().back() % unit != 0) pending.push_back(last);
+      if (canRound && type.getShape().back() % unit > 0) pending.push_back(last);
       for (auto [axis, old] : llvm::zip(axes[value], type.getShape())) {
         unsigned group = root(axis);
         dependents[group].push_back(last);
         if (bounds[group] != old) pending.push_back(last);
       }
+    }
+    // Packing a widened coefficient column transposes it, so its rows
+    // become the contiguous axis. Activate row alignment when its width grows.
+    for (Operation *broadcast : rowBroadcastColumns) {
+      Value column = broadcast->getOperand(1);
+      unsigned rows = root(axes[column][0]), cols = root(axes[column][1]);
+      int64_t unit = allocationUnit(cast<TileType>(column.getType()).getElementType());
+      alignment[rows] = std::max(alignment[rows], unit);
+      dependents[cols].push_back(rows);
+      if (bounds[cols] > 1) pending.push_back(rows);
     }
     propagateAlignedBounds(alignment, dependents, pending);
   }
@@ -1313,6 +1326,91 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     castOp.getResult().replaceAllUsesExcept(live, live.getOperation());
   }
 
+  // Strip-mine a unit-stride loop that stores individual lanes of a row tile.
+  // Reuse the loop body so all destination index expressions keep their meaning.
+  static bool isLaneStoreCandidate(pypto::RangeOp loop, pypto::SliceOp slice) {
+    Block &body = loop.getBody().front();
+    return !slice.getDropDims() && slice.getWindow() == ArrayRef<int64_t>({1, 1}) && slice->hasOneUse() &&
+           isa<pypto::StoreOp>(*slice->user_begin()) && matchPattern(loop.getLowerBound(), m_Zero()) &&
+           matchPattern(loop.getStep(), m_One()) && matchPattern(slice.getOffsets()[0], m_Zero()) &&
+           slice.getOffsets()[1] == body.getArgument(0);
+  }
+
+  static bool tryRewritePackedLaneStore(pypto::RangeOp loop, Block &body, pypto::StoreOp store, OpBuilder &builder,
+                                        Location loc, Value base, Value rows, Value count, TileType square) {
+    auto dest = dyn_cast<MemRefType>(store.getDest().getType());
+    if (!dest || dest.getRank() != 2 || !dest.getLayout().isIdentity() || store.getOffsets().size() != 2 ||
+        store->getBlock() != &body || std::distance(body.begin(), body.end()) != 3)
+      return false;
+    auto row = store.getOffsets()[0].getDefiningOp<arith::AddIOp>();
+    if (!row || row->getBlock() != &body || row.getRhs() != body.getArgument(0) ||
+        row.getLhs() == body.getArgument(0) ||
+        store.getOffsets()[1] == body.getArgument(0) || store.getOffsets()[1] == row.getResult())
+      return false;
+    Value start = builder.create<arith::AddIOp>(loc, row.getLhs(), base);
+    Value one = builder.create<arith::ConstantIndexOp>(loc, 1);
+    Value column = builder.create<pypto::ReshapeOp>(loc, square, rows, ValueRange{}, ValueRange{count, one});
+    builder.create<pypto::StoreOp>(loc, column, store.getDest(), ValueRange{start, store.getOffsets()[1]});
+    loop.erase();
+    return true;
+  }
+
+  static void alignLaneStore(pypto::RangeOp loop) {
+    Block &body = loop.getBody().front();
+    auto slice = dyn_cast_or_null<pypto::SliceOp>(body.empty() ? nullptr : &body.front());
+    if (!slice || !isLaneStoreCandidate(loop, slice))
+      return;
+    Value iv = body.getArgument(0);
+    Value zero = loop.getLowerBound(), one = loop.getStep(), elements = loop.getUpperBound();
+    Value rowInput = slice.getSource();
+    auto tile = dyn_cast<TileType>(rowInput.getType());
+    if (!tile || !tile.hasStaticShape() || tile.getRank() != 2 || tile.getShape()[0] != 1)
+      return;
+    Type elem = tile.getElementType();
+    int64_t rowWidth = allocationUnit(elem);
+    int64_t alignedWidth = llvm::alignTo(tile.getShape()[1], rowWidth);
+    OpBuilder builder(loop);
+    Location loc = loop.getLoc();
+    // Each square starts with one output block. Pad the final window so all
+    // physical reads are in bounds, including when the logical tail is partial.
+    int64_t windowWidth = rowWidth * rowWidth;
+    rowInput = builder.create<pypto::FillPadExpandOp>(
+        loc, pypto::TileType::get(elem, {1, alignedWidth + windowWidth - rowWidth}), rowInput,
+        builder.getStringAttr("zero"));
+    Value step = builder.create<arith::ConstantIndexOp>(loc, rowWidth);
+    auto chunks = builder.create<pypto::RangeOp>(loc, zero, elements, step);
+    Block *chunkBody = builder.createBlock(&chunks.getBody(), {}, {builder.getIndexType()}, {loc});
+    Value base = chunkBody->getArgument(0);
+    Value chunk = builder.create<pypto::SliceOp>(
+        loc, pypto::TileType::get(elem, {1, windowWidth}), rowInput,
+        builder.getDenseI64ArrayAttr({1, windowWidth}), ValueRange{zero, base}, DenseI64ArrayAttr{});
+    // Transposing the first row into the first column aligns every output lane.
+    auto square = pypto::TileType::get(elem, {rowWidth, rowWidth});
+    Value transposeInput = builder.create<pypto::ReshapeOp>(loc, square, chunk, ValueRange{}, ValueRange{});
+    Value rows = builder.create<pypto::TransposeOp>(loc, square, transposeInput, 0, 1);
+    llvm::APInt bound;
+    Value count = step;
+    if (!matchPattern(elements, m_ConstantInt(&bound)) || bound.getSExtValue() % rowWidth != 0) {
+      Value remaining = builder.create<arith::SubIOp>(loc, elements, base);
+      count = builder.create<arith::MinSIOp>(loc, remaining, step);
+    }
+    // A packed matrix supplies the GM row stride. The first column of
+    // the transposed square holds all lanes, including a possible tail.
+    auto store = cast<pypto::StoreOp>(*slice->user_begin());
+    if (tryRewritePackedLaneStore(loop, body, store, builder, loc, base, rows, count, square)) return;
+    loop->moveBefore(chunkBody, chunkBody->end());
+    loop.getUpperBoundMutable().assign(count);
+    builder.setInsertionPoint(slice);
+    Value index = builder.create<arith::AddIOp>(loc, base, iv);
+    iv.replaceAllUsesExcept(index, index.getDefiningOp());
+    Value lane = builder.create<pypto::SliceOp>(
+        loc, TileType::get(elem, {1, rowWidth}), rows, builder.getDenseI64ArrayAttr({1, rowWidth}),
+        ValueRange{iv, zero}, DenseI64ArrayAttr{});
+    Value narrowed = builder.create<pypto::ReshapeOp>(loc, lane.getType(), lane, ValueRange{}, ValueRange{one, one});
+    slice.getResult().replaceAllUsesWith(narrowed);
+    slice.erase();
+  }
+
   void runOnOperation() override {
     shapes.clear();
     axes.clear();
@@ -1326,6 +1424,8 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     requiredAlignments.clear();
     rowReductions.clear();
     keepdimCasts.clear();
+    getOperation().walk([](pypto::RangeOp loop) { alignLaneStore(loop); });
+    rowBroadcastColumns.clear();
     isolateAccumulatorInitializers();
     // Full tiles allocate private storage and have no observable unused results.
     getOperation().walk([](pypto::TileFullOp full) {
@@ -1356,6 +1456,22 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     if (llvm::any_of(ops, [&](Operation *op) { return failed(applyShapePlan(op)); })) {
       signalPassFailure();
       return;
+    }
+    for (Operation *broadcast : rowBroadcastColumns) {
+      Value coeff = broadcast->getOperand(1);
+      auto type = cast<TileType>(coeff.getType());
+      auto shape = type.getShape();
+      if (shape[1] <= 1) continue;
+      OpBuilder builder(broadcast);
+      Location loc = broadcast->getLoc();
+      auto tile = [&](int64_t r, int64_t c) { return TileType::get(type.getElementType(), {r, c}); };
+      Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+      auto valid = materializeValidExtents(coeff);
+      Value transposed = builder.create<pypto::TransposeOp>(loc, tile(shape[1], shape[0]), coeff, 0, 1);
+      Value row = builder.create<pypto::SliceOp>(loc, tile(1, shape[0]), transposed,
+          builder.getDenseI64ArrayAttr({1, shape[0]}), ValueRange{zero, zero}, DenseI64ArrayAttr{});
+      Value packed = builder.create<pypto::ReshapeOp>(loc, tile(shape[0], 1), row, ValueRange{}, valid);
+      broadcast->setOperand(1, packed);
     }
     for (auto cast : keepdimCasts) expandKeepdimCastOperand(cast);
     for (auto reduction : rowReductions) rewriteRowReductionScratch(reduction);

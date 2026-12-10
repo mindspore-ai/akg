@@ -203,6 +203,7 @@ void createPyptoPipeline(OpPassManager &pm, const std::string &arch) {
   // in the pass dumps.
   pm.nest<func::FuncOp>().addPass(npuvector::createLegalizeComparisonBroadcastPass());
   pm.nest<func::FuncOp>().addPass(createVectorToPyptoConversionPass());
+  pm.nest<func::FuncOp>().addPass(createCanonicalizerPass());
   // Tile values defined before a `pypto.spmd` but used only inside it would
   // be captured as InCore parameters, which must be TensorType: move them
   // into the region before shape alignment treats them like the rest.
