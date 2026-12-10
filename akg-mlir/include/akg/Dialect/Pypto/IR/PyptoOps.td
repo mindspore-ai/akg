@@ -262,9 +262,14 @@ def Pypto_CastOp : Pypto_Op<"cast"> {
     `mode` names the float-to-int rounding mode ("round"/"floor"/"ceil", the
     runtime `pl.cast` default "round" when absent).
 
-    The emitpy lowering emits `pl.cast(src, dtype)` (+ `mode=`).
+    `saturation_mode` ("on"/"off") selects saturating vs. bit-truncating
+    narrowing for integer targets; absent keeps the runtime default "on".
+
+    The emitpy lowering emits `pl.cast(src, dtype)` (+ `mode=`,
+    `saturation_mode=`).
   }];
-  let arguments = (ins AnyType:$source, OptionalAttr<StrAttr>:$mode);
+  let arguments = (ins AnyType:$source, OptionalAttr<StrAttr>:$mode,
+                   OptionalAttr<StrAttr>:$saturation_mode);
   let results = (outs AnyType:$result);
   let assemblyFormat = "$source attr-dict `:` type($source) `to` type($result)";
   let hasVerifier = 1;

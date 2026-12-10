@@ -1448,9 +1448,8 @@ class ReinterpretViewOpPattern : public OpConversionPattern<pypto::ReinterpretVi
   }
 };
 
-/// Rewrites `pypto.cast` into `pl.cast(src, dtype, mode=...)`; the rounding
-/// mode keyword only appears when the op names one (the runtime default is
-/// "round").
+/// Rewrites `pypto.cast` into `pl.cast(src, dtype, ...)`; the mode and
+/// saturation_mode keywords appear only when the op names them.
 class CastOpPattern : public OpConversionPattern<pypto::CastOp> {
  public:
   using OpConversionPattern<pypto::CastOp>::OpConversionPattern;
@@ -1471,6 +1470,10 @@ class CastOpPattern : public OpConversionPattern<pypto::CastOp> {
     if (auto mode = op.getMode()) {
       args.push_back(rewriter.getAttr<emitpy::OpaqueAttr>("\"" + mode->str() + "\""));
       keywords.push_back(rewriter.getStringAttr("mode"));
+    }
+    if (auto saturationMode = op.getSaturationMode()) {
+      args.push_back(rewriter.getAttr<emitpy::OpaqueAttr>("\"" + saturationMode->str() + "\""));
+      keywords.push_back(rewriter.getStringAttr("saturation_mode"));
     }
     rewriter.replaceOpWithNewOp<emitpy::CallOpaqueOp>(op, resultType, "pl.cast", ValueRange(operands),
                                                       rewriter.getArrayAttr(args), rewriter.getArrayAttr(keywords));

@@ -1,5 +1,7 @@
 // RUN: akg-opt %s --legalize-type-for-ascend | FileCheck %s
 // RUN: akg-opt %s --legalize-type-for-ascend="enable-i64-to-i32=true" | FileCheck %s --check-prefix=I64
+// RUN: akg-opt %s --legalize-type-for-ascend="arch=Ascend910B1" | FileCheck %s --check-prefix=ARCH
+// RUN: akg-opt %s --legalize-type-for-ascend="arch=Ascend950PR_9579" | FileCheck %s --check-prefix=REG
 
 // CHECK-LABEL: func.func @test_load_bf16(%arg0: memref<4xbf16>) -> memref<4xbf16> {
 // CHECK:         %alloc = memref.alloc() {alignment = 64 : i64} : memref<4xbf16>
@@ -195,10 +197,22 @@ func.func @test_i8_to_i64_with_compute(%arg0: memref<4xi8>, %arg1: memref<4xi64>
 }
 
 // CHECK-LABEL: func.func @test_int_ext_default(
-// CHECK: arith.extui %arg0 : i8 to i32
-// CHECK: arith.extsi %arg0 : i8 to i32
-// CHECK: arith.extui %arg1 : i1 to i32
-// CHECK: arith.extsi %arg1 : i1 to i32
+// CHECK:       %[[U8F:.*]] = arith.sitofp %arg0 : i8 to f16
+// CHECK:       %[[U8W:.*]] = arith.fptosi %[[U8F]] : f16 to i32
+// CHECK:       arith.andi %[[U8W]], %{{.*}} : i32
+// CHECK:       %[[S8F:.*]] = arith.sitofp %arg0 : i8 to f16
+// CHECK:       arith.fptosi %[[S8F]] : f16 to i32
+// CHECK:       %[[UBF:.*]] = arith.uitofp %arg1 : i1 to f16
+// CHECK:       arith.fptosi %[[UBF]] : f16 to i32
+// CHECK:       %[[SBF:.*]] = arith.uitofp %arg1 : i1 to f16
+// CHECK:       %[[SBW:.*]] = arith.fptosi %[[SBF]] : f16 to i32
+// CHECK:       arith.subi %{{.*}}, %[[SBW]] : i32
+// Reg-based targets extend i1/i8 -> i32 natively.
+// REG-LABEL:   func.func @test_int_ext_default(
+// REG:         arith.extui %arg0 : i8 to i32
+// REG:         arith.extsi %arg0 : i8 to i32
+// REG:         arith.extui %arg1 : i1 to i32
+// REG:         arith.extsi %arg1 : i1 to i32
 func.func @test_int_ext_default(%arg0: i8, %arg1: i1) -> (i32, i32, i32, i32) {
   %0 = arith.extui %arg0 : i8 to i32
   %1 = arith.extsi %arg0 : i8 to i32
@@ -206,7 +220,6 @@ func.func @test_int_ext_default(%arg0: i8, %arg1: i1) -> (i32, i32, i32, i32) {
   %3 = arith.extsi %arg1 : i1 to i32
   return %0, %1, %2, %3 : i32, i32, i32, i32
 }
-
 
 // CHECK-LABEL: func.func @test_i8_to_f32(%arg0: i8) -> f32 {
 // CHECK:         %[[UF16:.*]] = arith.uitofp %arg0 : i8 to f16
@@ -218,4 +231,91 @@ func.func @test_i8_to_f32(%arg0: i8) -> f32 {
   %1 = arith.sitofp %arg0 : i8 to f32
   %2 = arith.addf %0, %1 : f32
   return %2 : f32
+}
+
+// Zero-extending a truncated value keeps the low bits, so the pair folds into
+// a mask in the wide domain. The narrowing hop must not survive: PyPTO has no
+// native INT32 -> INT8 conversion and legalizes it through FP16 with
+// destination saturation on, which clamps instead of truncating.
+
+// CHECK-LABEL: func.func @test_extui_of_trunci(
+// CHECK-NOT:   arith.trunci
+// CHECK:       %[[MASK:.*]] = arith.constant 255 : i32
+// CHECK:       %[[AND:.*]] = arith.andi %arg0, %[[MASK]] : i32
+// CHECK:       return %[[AND]] : i32
+// Reg-based targets keep the native narrowing/extension pair untouched.
+// REG-LABEL: func.func @test_extui_of_trunci(
+// REG:         arith.trunci %arg0 : i32 to i8
+// REG:         arith.extui %{{.*}} : i8 to i32
+func.func @test_extui_of_trunci(%arg0: i32) -> i32 {
+  %0 = arith.trunci %arg0 : i32 to i8
+  %1 = arith.extui %0 : i8 to i32
+  return %1 : i32
+}
+
+// A narrowing result shared with other users folds the extension into a mask;
+// the remaining user still gets exact truncation via the masked FP16 bridge
+// instead of the saturating cast.
+// CHECK-LABEL: func.func @test_extui_of_trunci_multi_use(
+// CHECK:       arith.andi %arg0, %{{.*}} : i32
+// CHECK:       arith.sitofp %{{.*}} : i32 to f16
+// CHECK:       %[[NARROW:.*]] = arith.fptosi %{{.*}} : f16 to i8
+// CHECK:       %[[AND:.*]] = arith.andi %arg0, %{{.*}} : i32
+// CHECK:       %[[SF:.*]] = arith.sitofp %[[NARROW]] : i8 to f16
+// CHECK:       %[[SEXT:.*]] = arith.fptosi %[[SF]] : f16 to i32
+// CHECK:       return %[[AND]], %[[SEXT]] : i32, i32
+// REG-LABEL:   func.func @test_extui_of_trunci_multi_use(
+// REG:         arith.trunci %arg0 : i32 to i8
+// REG:         arith.extui %{{.*}} : i8 to i32
+// REG:         arith.extsi %{{.*}} : i8 to i32
+func.func @test_extui_of_trunci_multi_use(%arg0: i32) -> (i32, i32) {
+  %0 = arith.trunci %arg0 : i32 to i8
+  %1 = arith.extui %0 : i8 to i32
+  %2 = arith.extsi %0 : i8 to i32
+  return %1, %2 : i32, i32
+}
+
+// An eq comparison of a narrowed value widens the materialized i8 back through
+// FP16; the materialization already carries the exact low-bit pattern.
+// ARCH-LABEL: func.func @test_cmp_eq_of_trunci(
+// ARCH-NOT:   arith.trunci
+// ARCH:       %[[LOW:.*]] = arith.andi %arg0, %{{.*}} : i32
+// ARCH:       %[[HALF:.*]] = arith.sitofp %[[LOW]] : i32 to f16
+// ARCH:       %[[BYTE:.*]] = arith.fptosi %[[HALF]] : f16 to i8
+// ARCH:       %[[FP:.*]] = arith.sitofp %[[BYTE]] : i8 to f16
+// ARCH:       %[[EXT:.*]] = arith.fptosi %[[FP]] : f16 to i32
+// ARCH:       arith.cmpi eq, %[[EXT]], %c-1_i32 : i32
+// REG-LABEL:   func.func @test_cmp_eq_of_trunci(
+// REG:         arith.trunci %arg0 : i32 to i8
+// REG:         arith.cmpi eq, %{{.*}}, %c-1_i8 : i8
+func.func @test_cmp_eq_of_trunci(%arg0: i32) -> i1 {
+  %c-1_i8 = arith.constant -1 : i8
+  %0 = arith.trunci %arg0 : i32 to i8
+  %1 = arith.cmpi eq, %0, %c-1_i8 : i8
+  return %1 : i1
+}
+
+// A bare truncation to i8 masks the low 8 bits, bridges through FP16 (exact on
+// [0, 255]), and narrows with saturation off (pinned by CastToPyptoPattern).
+// CHECK-LABEL: func.func @test_trunc_i32_to_i8(
+// CHECK-NOT:   arith.trunci
+// CHECK:       %[[MASK:.*]] = arith.constant 255 : i32
+// CHECK:       %[[LOW:.*]] = arith.andi %arg0, %[[MASK]] : i32
+// CHECK:       %[[HALF:.*]] = arith.sitofp %[[LOW]] : i32 to f16
+// CHECK:       %[[OUT:.*]] = arith.fptosi %[[HALF]] : f16 to i8
+// CHECK:       return %[[OUT]] : i8
+// ARCH-LABEL: func.func @test_trunc_i32_to_i8(
+// ARCH-NOT:   arith.trunci
+// ARCH:       %[[MASK:.*]] = arith.constant 255 : i32
+// ARCH:       %[[LOW:.*]] = arith.andi %arg0, %[[MASK]] : i32
+// ARCH:       %[[HALF:.*]] = arith.sitofp %[[LOW]] : i32 to f16
+// ARCH:       %[[OUT:.*]] = arith.fptosi %[[HALF]] : f16 to i8
+// ARCH:       return %[[OUT]] : i8
+// Reg-based targets keep the native truncation untouched.
+// REG-LABEL:   func.func @test_trunc_i32_to_i8(
+// REG:         arith.trunci %arg0 : i32 to i8
+// REG:         return %{{.*}} : i8
+func.func @test_trunc_i32_to_i8(%arg0: i32) -> i8 {
+  %0 = arith.trunci %arg0 : i32 to i8
+  return %0 : i8
 }

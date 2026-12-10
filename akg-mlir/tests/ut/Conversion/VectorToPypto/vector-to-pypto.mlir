@@ -962,7 +962,7 @@ func.func @test_padded_cmp_narrow_cast(%arg0 : memref<1x6xf32>, %arg1 : memref<1
   // PYPTO: %[[ZERO:.*]] = pypto.tile_full "0" : !pypto.tile<i32, [2, 6]>
   // PYPTO: %[[UNPACK:.*]] = pypto.select %[[MASK]], %[[ONE]], %[[ZERO]] : !pypto.tile<i1, [2, 6]>, !pypto.tile<i32, [2, 6]>, !pypto.tile<i32, [2, 6]> to !pypto.tile<i32, [2, 6]>
   // PYPTO: %[[HALF:.*]] = pypto.cast %[[UNPACK]] : !pypto.tile<i32, [2, 6]> to !pypto.tile<f16, [2, 6]>
-  // PYPTO: %[[BYTE:.*]] = pypto.cast %[[HALF]] : !pypto.tile<f16, [2, 6]> to !pypto.tile<i8, [2, 6]>
+  // PYPTO: %[[BYTE:.*]] = pypto.cast %[[HALF]] {saturation_mode = "off"} : !pypto.tile<f16, [2, 6]> to !pypto.tile<i8, [2, 6]>
   // PYPTO: pypto.store %[[BYTE]], %arg2[{{.*}}]
   // PYPTO: %[[LEGACY_ONE:.*]] = pypto.tile_full "1" : vector<2x8xi32>
   // PYPTO: %[[LEGACY_ZERO:.*]] = pypto.tile_full "0" : vector<2x8xi32>

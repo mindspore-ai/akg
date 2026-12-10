@@ -163,6 +163,20 @@ func.func @tile_views(%a : !pypto.tile<f32, [8, 16]>) {
 
 // -----
 
+// pypto.cast optional keyword attributes: mode and saturation_mode.
+
+func.func @tile_cast_attrs(%a : !pypto.tile<f32, [4, 8]>, %b : !pypto.tile<f16, [4, 8]>) {
+  // CHECK-LABEL: func.func @tile_cast_attrs(
+  // CHECK: emitpy.call_opaque "pl.cast"(%arg0) {args = [0 : index, #emitpy.opaque<"pl.INT32">, #emitpy.opaque<"\22trunc\22">], keyword_args = ["", "", "mode"]}
+  // CHECK: emitpy.call_opaque "pl.cast"(%arg1) {args = [0 : index, #emitpy.opaque<"pl.INT8">, #emitpy.opaque<"\22trunc\22">, #emitpy.opaque<"\22off\22">], keyword_args = ["", "", "mode", "saturation_mode"]}
+
+  %m = pypto.cast %a {mode = "trunc"} : !pypto.tile<f32, [4, 8]> to !pypto.tile<i32, [4, 8]>
+  %s = pypto.cast %b {mode = "trunc", saturation_mode = "off"} : !pypto.tile<f16, [4, 8]> to !pypto.tile<i8, [4, 8]>
+  return
+}
+
+// -----
+
 // Comparison and selection.
 
 func.func @tile_cmp_select(%a : !pypto.tile<f32, [4, 8]>, %b : !pypto.tile<f32, [4, 8]>) {
