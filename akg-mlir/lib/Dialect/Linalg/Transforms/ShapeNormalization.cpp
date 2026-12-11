@@ -1135,11 +1135,17 @@ struct ShapeNormalState {
     }
     if (targetSymShape.empty()) {
       auto inputMemRefTy = cast<MemRefType>(newRet.getType());
-      Type newType = MemRefType::get(getAxesSizes(targetSymShape), elementType);
+      // Use an identity layout for zero-offset collapses. A non-zero offset
+      // must be preserved because it is part of the scalar memref layout.
+      Type newType = MemRefType::get(ArrayRef<int64_t>{}, elementType, MemRefLayoutAttrInterface{},
+                                     inputMemRefTy.getMemorySpace());
       if (auto stridedLayout = dyn_cast<StridedLayoutAttr>(inputMemRefTy.getLayout())) {
-        auto scalarLayout =
-          StridedLayoutAttr::get(inputMemRefTy.getContext(), stridedLayout.getOffset(), ArrayRef<int64_t>{});
-        newType = MemRefType::get({}, elementType, scalarLayout, inputMemRefTy.getMemorySpace());
+        if (stridedLayout.getOffset() != 0) {
+          auto scalarLayout = StridedLayoutAttr::get(inputMemRefTy.getContext(), stridedLayout.getOffset(),
+                                                     ArrayRef<int64_t>{});
+          newType = MemRefType::get(ArrayRef<int64_t>{}, elementType, scalarLayout,
+                                    inputMemRefTy.getMemorySpace());
+        }
       }
       newType = manager.updateSymbolicShape(newType, inputSymshape);
       SmallVector<ReassociationIndices> reassociation;
