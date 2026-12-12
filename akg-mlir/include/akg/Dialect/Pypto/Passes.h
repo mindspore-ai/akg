@@ -20,6 +20,7 @@
 #include <memory>
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
+#include "akg/Dialect/Pypto/Transforms/PyptoNormalizeTileRank.h"
 
 namespace mlir {
 std::unique_ptr<Pass> createPyptoAlignShapePass();

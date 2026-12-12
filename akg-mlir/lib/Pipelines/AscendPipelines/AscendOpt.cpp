@@ -208,6 +208,7 @@ void createPyptoPipeline(OpPassManager &pm) {
   // into the region before shape alignment treats them like the rest.
   pm.nest<func::FuncOp>().addPass(createPyptoSinkTilePass());
   pm.nest<func::FuncOp>().addPass(createPyptoAlignShapePass());
+  pm.nest<func::FuncOp>().addPass(createPyptoNormalizeTileRankPass());
   pm.nest<func::FuncOp>().addPass(createPyptoToEmitPyConversionPass());
   // Drop module-level constant buffers left dead by the conversion.
   pm.addPass(createSymbolDCEPass());
