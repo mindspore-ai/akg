@@ -824,6 +824,23 @@ class LocalAssignOpPattern : public OpConversionPattern<pypto::AssignOp> {
   }
 };
 
+class ScalarIfPattern : public OpConversionPattern<scf::IfOp> {
+ public:
+  using OpConversionPattern<scf::IfOp>::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(scf::IfOp op, OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const override {
+    if (op.getNumResults()) return failure();
+    auto guard = rewriter.create<emitpy::IfOp>(op.getLoc(), "{}", ValueRange{adaptor.getCondition()});
+    for (auto [source, dest] : llvm::zip(op->getRegions(), guard->getRegions())) {
+      if (source.empty()) continue;
+      rewriter.eraseOp(source.front().getTerminator());
+      rewriter.inlineRegionBefore(source, dest, dest.end());
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 template <typename LoopOp>
 class CountedLoopPattern : public OpConversionPattern<LoopOp> {
  public:
@@ -1956,10 +1973,7 @@ struct ConvertPyptoToEmitPyPass : impl::ConvertPyptoToEmitPyBase<ConvertPyptoToE
     // named after the arith op itself (addi, floordivsi, select, ...),
     // and the index constants feeding subscripts and
     // `emitpy.for` bounds onto `emitpy.literal`. Stage one already
-    // rewrote all control flow into `pypto.spmd`/`pypto.range`, so this
-    // pass is a straight pypto -> emitpy retargeting plus the scalar
-    // arith lowering; any raw tile arith/scf reaching it means an input
-    // stage one never saw, and fails loudly here.
+    // rewrote loops into PyPTO ops and preserved scalar scf.if guards.
     target.addDynamicallyLegalOp<arith::ConstantOp>([](arith::ConstantOp op) { return !isa<IndexType>(op.getType()); });
     target.addIllegalOp<arith::CmpIOp, arith::CmpFOp, arith::SelectOp>();
     target.addIllegalDialect<scf::SCFDialect>();
@@ -1976,8 +1990,9 @@ struct ConvertPyptoToEmitPyPass : impl::ConvertPyptoToEmitPyBase<ConvertPyptoToE
                  ReshapeOpPattern, TransposeOpPattern, ReinterpretViewOpPattern, CastOpPattern, CmpOpPattern,
                  ReductionOpPattern, ReadOpPattern, WriteOpPattern, LoadOpPattern, StoreOpPattern, MatmulOpPattern>(
       typeConverter, patterns.getContext());
-    patterns.add<LocalAssignOpPattern, IndexConstantOpPattern, SpmdOpPattern, CountedLoopPattern<pypto::RangeOp>,
-                 CountedLoopPattern<pypto::PipelineOp>>(typeConverter, patterns.getContext());
+    patterns.add<ScalarIfPattern, LocalAssignOpPattern, IndexConstantOpPattern, SpmdOpPattern,
+                 CountedLoopPattern<pypto::RangeOp>, CountedLoopPattern<pypto::PipelineOp>>(typeConverter,
+                                                                                            patterns.getContext());
     // Scalar comparisons kept by stage one lower onto the eq/ne/lt/le/gt/ge
     // pseudo-callees (`pl.cmp` has no scalar overload).
     patterns.add<ArithCmpPattern<arith::CmpIOp>, ArithCmpPattern<arith::CmpFOp>>(typeConverter, patterns.getContext());

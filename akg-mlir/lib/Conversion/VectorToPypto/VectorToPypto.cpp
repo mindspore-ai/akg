@@ -3799,18 +3799,10 @@ static bool invertFloatSelectMask(Operation *select, Value literal, Value tile,
   auto cmp = select->getOperand(0).getDefiningOp<npuvector::CmpFOp>();
   auto lhsType = cmp ? dyn_cast<ShapedType>(cmp.getLhs().getType()) : ShapedType();
   if (!lhsType || !lhsType.getElementType().isF32()) return false;
-  using Pred = arith::CmpFPredicate;
-  Pred inverse;
-  switch (cmp.getPredicate()) {
-    case Pred::ULT: inverse = Pred::OGE; break;
-    case Pred::ULE: inverse = Pred::OGT; break;
-    case Pred::UGT: inverse = Pred::OLE; break;
-    case Pred::UGE: inverse = Pred::OLT; break;
-    case Pred::UNE: inverse = Pred::OEQ; break;
-    default: return false;
-  }
+  auto inverse = mlir::akg::pto::inverseSelectPredicate(cmp.getPredicate());
+  if (!inverse) return false;
   OpBuilder builder(select);
-  Value mask = builder.create<npuvector::CmpFOp>(cmp.getLoc(), cmp.getType(), inverse, cmp.getLhs(), cmp.getRhs());
+  Value mask = builder.create<npuvector::CmpFOp>(cmp.getLoc(), cmp.getType(), *inverse, cmp.getLhs(), cmp.getRhs());
   select->setOperands(ValueRange{mask, tile, literal});
   if (cmp->use_empty()) deadCmps.push_back(cmp);
   return true;
@@ -5739,6 +5731,10 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
     // `pypto.spmd` multi-core launches and scf.for onto the `pypto.range`
     // per-core tile loop.
     target.addIllegalDialect<scf::SCFDialect>();
+    // Keep scalar guards around side-effecting tile operations until EmitPy lowering.
+    target.addDynamicallyLegalOp<scf::IfOp>([](scf::IfOp op) { return op.getNumResults() == 0; });
+    target.addDynamicallyLegalOp<scf::YieldOp>(
+      [](scf::YieldOp op) { return op.getNumOperands() == 0 && isa<scf::IfOp>(op->getParentOp()); });
     // Allocations are handled by rewriteFunctionOutputs; any survivor means
     // a use this backend cannot express. The view ops must become `pl.*`
     // tiles: the Python emitter has no memref form, so leaving them legal
