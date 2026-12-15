@@ -18,6 +18,7 @@
 #define AKG_DIALECT_NPUVECTOR_PASSES_H_
 
 #include "akg/Dialect/NPUVector/Transforms/EliminateNPUVectorRedundantOps.h"
+#include "akg/Dialect/NPUVector/Transforms/LegalizeComparisonBroadcast.h"
 #include "akg/Dialect/NPUVector/Transforms/ElimScfIterArgs.h"
 #include "akg/Dialect/NPUVector/Transforms/OutlineVectorFunction.h"
 #include "akg/Dialect/NPUVector/Transforms/RefineNPUVectorStaticShape.h"

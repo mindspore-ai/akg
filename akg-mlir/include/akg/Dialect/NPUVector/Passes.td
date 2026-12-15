@@ -19,6 +19,13 @@
 
 include "mlir/Pass/PassBase.td"
 
+def LegalizeNPUVectorComparisonBroadcast
+    : Pass<"legalize-npuvector-comparison-broadcast", "mlir::func::FuncOp"> {
+  let summary = "Move comparison before NPUVector broadcast";
+  let constructor = "mlir::npuvector::createLegalizeComparisonBroadcastPass()";
+  let dependentDialects = ["npuvector::NPUVectorDialect"];
+}
+
 def EliminateNPUVectorRedundantOps
     : Pass<"eliminate-npuvector-redundant-ops", "mlir::func::FuncOp"> {
   let summary = "Eliminate semantically redundant NPUVector reads and seed reads";

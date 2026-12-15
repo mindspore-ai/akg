@@ -201,6 +201,7 @@ void createPyptoPipeline(OpPassManager &pm) {
   // pypto layer is lowered to the emitpy call_opaque forms. Keeping the
   // stages as separate passes makes the intermediate pypto IR visible
   // in the pass dumps.
+  pm.nest<func::FuncOp>().addPass(npuvector::createLegalizeComparisonBroadcastPass());
   pm.nest<func::FuncOp>().addPass(createVectorToPyptoConversionPass());
   pm.nest<func::FuncOp>().addPass(createPyptoAlignShapePass());
   pm.nest<func::FuncOp>().addPass(createPyptoToEmitPyConversionPass());

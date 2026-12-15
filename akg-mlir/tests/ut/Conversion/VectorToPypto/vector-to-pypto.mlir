@@ -1,6 +1,6 @@
-// RUN: akg-opt %s -convert-vector-to-pypto -convert-pypto-to-emitpy | FileCheck %s --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
-// RUN: akg-opt %s -convert-vector-to-pypto | FileCheck %s --check-prefix=PYPTO --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
-// RUN: akg-opt %s -convert-vector-to-pypto | akg-opt -convert-pypto-to-emitpy | FileCheck %s --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
+// RUN: akg-opt %s --legalize-npuvector-comparison-broadcast -convert-vector-to-pypto -convert-pypto-to-emitpy | FileCheck %s --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
+// RUN: akg-opt %s --legalize-npuvector-comparison-broadcast -convert-vector-to-pypto | FileCheck %s --check-prefix=PYPTO --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
+// RUN: akg-opt %s --legalize-npuvector-comparison-broadcast -convert-vector-to-pypto | akg-opt -convert-pypto-to-emitpy | FileCheck %s --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
 
 // FP8 conversion keeps the exact format through constants, tiles and output tensors.
 func.func @test_fp8_e4m3fn(%arg0 : !npuvector<1x32xf32>, %arg1 : memref<1x32xf8E4M3FN>, %arg2 : memref<1x32xf32>, %arg3 : memref<1x32xf8E4M3FN>) {
@@ -292,7 +292,7 @@ func.func @test_partial_reduction_and_casts(%arg0 : !npuvector<4x8xi32>) -> !npu
   // PYPTO: %[[TMP:.*]] = pypto.create_tile : <i32, [4, 8]>
   // PYPTO: %[[R:.*]] = pypto.reduction max, col, %arg0, %[[TMP]] : !pypto.tile<i32, [4, 8]>, {{.*}} -> !pypto.tile<i32, [8]>
   // PYPTO: %[[E:.*]] = pypto.cast %[[R]] : !pypto.tile<i32, [8]> to !pypto.tile<i64, [8]>
-  // PYPTO: %[[W:.*]] = pypto.cast %[[E]] : !pypto.tile<i64, [8]> to !pypto.tile<i32, [8]>
+  // PYPTO: %[[W:.*]] = pypto.cast %[[E]] {saturation_mode = "off"} : !pypto.tile<i64, [8]> to !pypto.tile<i32, [8]>
   // PYPTO: pypto.store {{.*}}, {{.*}} : !pypto.tile<i32, [1, 8]>, memref<1x8xi32>
 
   %r = npuvector.reduction <maxsi>, %arg0 {reduction_dims = array<i64: 0>} : !npuvector<4x8xi32> into !npuvector<8xi32>
@@ -900,8 +900,9 @@ func.func @test_mapped_cmp_select(%arg0 : memref<10xi64>, %arg1 : memref<10xi8>,
   // PYPTO: %[[WIDE:.*]] = pypto.cast %[[SELECTED]] : !pypto.tile<i32, [10]> to !pypto.tile<i64, [10]>
   // PYPTO: pypto.reshape %[[WIDE]] : !pypto.tile<i64, [10]> to !pypto.tile<i64, [1, 10]>
   // PYPTO: %[[DATA:.*]] = pypto.load %arg4[{{.*}}] : memref<2x32xf32> -> !pypto.tile<f32, [2, 32]>
-  // PYPTO: %[[CARRIER:.*]] = pypto.tile_full "0.0" extents[{{.*}}] : !pypto.tile<f32, [2, 32]>
-  // PYPTO: %[[LIFTED:.*]] = pypto.col_expand_add %[[CARRIER]], {{.*}} to !pypto.tile<f32, [2, 32]>
+  // PYPTO: %[[CARRIER:.*]] = pypto.tile_full "0.0" : !pypto.tile<f32, [2, 32]>
+  // PYPTO: %[[EXPANDED:.*]] = pypto.col_expand_add %[[CARRIER]], {{.*}} to !pypto.tile<f32, [2, 32]>
+  // PYPTO: %[[LIFTED:.*]] = pypto.reshape %[[EXPANDED]]{{.*}} valid[{{.*}}] : !pypto.tile<f32, [2, 32]> to !pypto.tile<f32, [2, 32]>
   // PYPTO: %[[COLUMN_MASK:.*]] = pypto.cmp {{ *}}eq, %[[LIFTED]], {{.*}} -> !pypto.tile<i1, [2, 32]>
   // PYPTO: %[[LANES:.*]] = pypto.select %[[COLUMN_MASK]],
   // PYPTO: %[[INV:.*]] = pypto.cmp eq, %[[LANES]],
@@ -1120,5 +1121,128 @@ func.func @test_spmd_rank0_workspace(%arg0 : memref<32xf32>, %arg1 : memref<32xf
     %final = npuvector.transfer_read %alloc[], %cf0 : memref<f32>, !npuvector.f32
     npuvector.transfer_write %final, %arg1[%blk] : !npuvector.f32, memref<32xf32>
   } {mapping = [#hivm.block]}
+  return
+}
+
+// -----
+
+// A tail block compares fewer rows than its window holds and broadcasts the
+// mask onto the data columns. The packed mask is not an elementwise tile, so
+// the lift cannot expand it onto a BOOL carrier: the comparison is rebuilt at
+// the broadcast's geometry over the lifted bytes (through an FP16 carrier on
+// A2/A3, cast back to INT8), and the select reads the rebuilt mask.
+func.func @test_dynamic_cmp_mask_row_lift(%arg0: memref<2048xi8>, %arg1: memref<2048x512xbf16>, %arg2: memref<2048x512xf32>, %rows: index) {
+  // PYPTO-LABEL: func.func @test_dynamic_cmp_mask_row_lift(
+  // PYPTO: %[[BYTES:[0-9]+]] = pypto.load {{.*}} -> !pypto.tile<i8, [32]>
+  // PYPTO: %[[LANES:[0-9]+]] = pypto.cast %[[BYTES]] : !pypto.tile<i8, [32]> to !pypto.tile<f16, [32]>
+  // PYPTO: %[[ROW:[0-9]+]] = pypto.reshape %[[LANES]]{{.*}} : !pypto.tile<f16, [32]> to !pypto.tile<f16, [32, 1]>
+  // PYPTO: %[[CARRIER:[0-9]+]] = pypto.tile_full "0.0" extents[{{.*}}] : !pypto.tile<f16, [32, 512]>
+  // PYPTO: pypto.reshape %[[CARRIER]]{{.*}} valid[{{.*}}] : !pypto.tile<f16, [32, 512]> to !pypto.tile<f16, [32, 512]>
+  // PYPTO: %[[LIFTED:[0-9]+]] = pypto.row_expand_add {{.*}}, %[[ROW]] : !pypto.tile<f16, [32, 512]>, !pypto.tile<f16, [32, 1]> to !pypto.tile<f16, [32, 512]>
+  // PYPTO: %[[NARROW:[0-9]+]] = pypto.cast %[[LIFTED]]{{.*}} : !pypto.tile<f16, [32, 512]> to !pypto.tile<i8, [32, 512]>
+  // PYPTO: %[[MASK:[0-9]+]] = pypto.cmp ne, %[[NARROW]], {{.*}} -> !pypto.tile<i1, [32, 512]>
+  // PYPTO: pypto.select %[[MASK]], {{.*}} : !pypto.tile<i1, [32, 512]>, !pypto.tile<f32, [32, 512]>, f32 to !pypto.tile<f32, [32, 512]>
+  // PYPTO-NOT: pypto.tile_full "0"{{.*}} : !pypto.tile<i1,
+  // CHECK-LABEL: func.func @test_dynamic_cmp_mask_row_lift(
+  // CHECK-DAG: %[[LANES:[0-9]+]] = emitpy.call_opaque "pl.cast"({{.*}}) {{.*}}"pl.FP16"
+  // CHECK-DAG: %[[ROW:[0-9]+]] = emitpy.call_opaque "pl.reshape"(%[[LANES]]) {{.*}}"[32, 1]"
+  // CHECK-DAG: %[[CARRIER:[0-9]+]] = emitpy.call_opaque "pl.tile.full"() {{.*}}"pl.FP16"
+  // CHECK: %[[LIFTED:[0-9]+]] = emitpy.call_opaque "pl.row_expand_add"({{.*}}, %[[ROW]])
+  // CHECK: %[[NARROW:[0-9]+]] = emitpy.call_opaque "pl.cast"(%[[LIFTED]]) {{.*}}"pl.INT8"
+  // CHECK: %[[MASK:[0-9]+]] = emitpy.call_opaque "pl.tile.cmps"(%[[NARROW]])
+  // CHECK: emitpy.call_opaque "pl.tile.select"(%[[MASK]],
+  // CHECK-NOT: "pl.BOOL"
+
+  %c0 = arith.constant 0 : index
+  %c32 = arith.constant 32 : index
+  %c512 = arith.constant 512 : index
+  %c0_i8 = arith.constant 0 : i8
+  %cst_bf16 = arith.constant 0.0 : bf16
+  %cst_f32 = arith.constant 0.0 : f32
+  %bytes = npuvector.transfer_read %arg0[%c0] [%rows] [%c32], %c0_i8 : memref<2048xi8>, !npuvector<?xi8>
+  %data = npuvector.transfer_read %arg1[%c0, %c0] [%rows, %c512] [%c32, %c512], %cst_bf16 : memref<2048x512xbf16>, !npuvector<?x512xbf16>
+  %wide = npuvector.extf %data : !npuvector<?x512xbf16> to !npuvector<?x512xf32>
+  %zero = npuvector.broadcast %c0_i8[%rows] [%c32] : i8 to !npuvector<?xi8>
+  %mask = npuvector.cmpi ne, %bytes, %zero : !npuvector<?xi8> to !npuvector<?xi1>
+  %fallback = npuvector.broadcast %cst_f32[%rows, %c512] [%c32, %c512] : f32 to !npuvector<?x512xf32>
+  %row_mask = npuvector.broadcast %mask[%rows, %c512] [%c32, %c512] : !npuvector<?xi1> to !npuvector<?x512xi1> {dimension = array<i64: 0>}
+  %selected = npuvector.select %row_mask, %wide, %fallback : !npuvector<?x512xi1>, !npuvector<?x512xf32>
+  npuvector.transfer_write %selected, %arg2[%c0, %c0] : !npuvector<?x512xf32>, memref<2048x512xf32>
+  return
+}
+// -----
+
+// Integer narrowing keeps the low bits: pl.cast saturates integer destinations
+// by default, so trunci asks for the non-saturating conversion. A zero
+// extension of a byte is legalized before this conversion (LegalizeTypeForAscend
+// widens it signed and masks the source bits), so extui is the plain widening.
+
+func.func @test_int_narrow_and_zero_extend(%arg0 : memref<8xi32>, %arg1 : memref<8xi8>, %arg2 : memref<8xi32>) {
+  // CHECK-LABEL: func.func @test_int_narrow_and_zero_extend(
+  // CHECK: %[[WIDE:.*]] = emitpy.call_opaque "pl.load"(%arg0)
+  // CHECK: %[[NARROW:.*]] = emitpy.call_opaque "pl.cast"(%[[WIDE]]) {args = [0 : index, #emitpy.opaque<"pl.INT8">, #emitpy.opaque<"\22off\22">], keyword_args = ["", "", "saturation_mode"]}
+  // CHECK: %[[BITS:.*]] = emitpy.call_opaque "pl.load"(%arg1)
+  // CHECK: %[[ZEROED:.*]] = emitpy.call_opaque "pl.cast"(%[[BITS]]) {args = [0 : index, #emitpy.opaque<"pl.INT32">], keyword_args = ["", ""]}
+  // CHECK: %[[MASKED:.*]] = emitpy.call_opaque "pl.cast"(%[[NARROW]]) {args = [0 : index, #emitpy.opaque<"pl.INT32">], keyword_args = ["", ""]}
+  // CHECK: %[[SUM:.*]] = emitpy.call_opaque "pl.add"(%[[ZEROED]], %[[MASKED]])
+  // CHECK-NOT: pl.and_
+  // CHECK: emitpy.call_opaque "pl.reshape"(%[[SUM]])
+  // CHECK: emitpy.call_opaque "pl.store"({{%[0-9]+}}, {{.*}})
+
+  // PYPTO-LABEL: func.func @test_int_narrow_and_zero_extend(
+  // PYPTO: %[[NARROW:.*]] = pypto.cast {{.*}} {saturation_mode = "off"} : {{.*}} to !pypto.tile<i8, [8]>
+  // PYPTO: %[[ZEROED:.*]] = pypto.cast {{.*}} : !pypto.tile<i8, [8]> to !pypto.tile<i32, [8]>
+  // PYPTO: %[[MASKED:.*]] = pypto.cast %[[NARROW]] : !pypto.tile<i8, [8]> to !pypto.tile<i32, [8]>
+  // PYPTO: pypto.add %[[ZEROED]], %[[MASKED]] : {{.*}} to !pypto.tile<i32, [8]>
+  // PYPTO-NOT: pypto.and
+
+  %c0 = arith.constant 0 : index
+  %cst32 = arith.constant 0 : i32
+  %cst8 = arith.constant 0 : i8
+  %wide = npuvector.transfer_read %arg0[%c0], %cst32 : memref<8xi32>, !npuvector<8xi32>
+  %narrow = npuvector.trunci %wide : !npuvector<8xi32> to !npuvector<8xi8>
+  %bits = npuvector.transfer_read %arg1[%c0], %cst8 : memref<8xi8>, !npuvector<8xi8>
+  %zeroed = npuvector.extui %bits : !npuvector<8xi8> to !npuvector<8xi32>
+  %roundtrip = npuvector.extui %narrow : !npuvector<8xi8> to !npuvector<8xi32>
+  %sum = arith.addi %zeroed, %roundtrip : !npuvector<8xi32>
+  npuvector.transfer_write %sum, %arg2[%c0] : !npuvector<8xi32>, memref<8xi32>
+  return
+}
+
+// -----
+
+// A dynamic tile widened and masked in LegalizeTypeForAscend (`and(extsi(x),
+// 255)`) reaches a dynamic rank-1 store through the bitwise ops. They keep
+// the read's allocation like the arithmetic ones, so the store still names
+// the `[1, N]` bound the read allocated, and so does the tile-scalar mul
+// fused after them: its result type resolves through the `and`.
+
+func.func @test_dynamic_and_rank_one_store(%arg0: memref<2048xi8>, %arg1: memref<2048xi32>, %arg2: memref<2048xi32>, %n: index) {
+  // CHECK-LABEL: func.func @test_dynamic_and_rank_one_store(
+  // CHECK: emitpy.call_opaque "pl.and_"({{.*}}, {{.*}}) : (!emitpy.opaque<"pl.Tile{{\[}}[64], pl.INT32{{\]}}">
+  // CHECK: %[[MUL:.*]] = emitpy.call_opaque "pl.mul"({{.*}}, {{.*}})
+  // CHECK: emitpy.call_opaque "pl.reshape"(%[[MUL]]) {args = [0 : index, #emitpy.opaque<"[1, 64]">]
+  // CHECK: emitpy.call_opaque "pl.store"({{.*}}, {{.*}}) {args = [0 : index, #emitpy.opaque<"[0, 0]">, 1 : index]
+
+  // PYPTO-LABEL: func.func @test_dynamic_and_rank_one_store(
+  // PYPTO: %[[CAST:.*]] = pypto.cast {{.*}} : !pypto.tile<i8, [64]> to !pypto.tile<i32, [64]>
+  // PYPTO: %[[OTHER:.*]] = pypto.load {{.*}} -> !pypto.tile<i32, [64]>
+  // PYPTO: %[[AND:.*]] = pypto.and %[[CAST]], %[[OTHER]] : {{.*}} to !pypto.tile<i32, [64]>
+  // PYPTO: %[[SCALED:.*]] = pypto.mul %[[AND]], {{.*}} : !pypto.tile<i32, [64]>, i32 to !pypto.tile<i32, [64]>
+  // PYPTO: %[[ROW:.*]] = pypto.reshape %[[SCALED]] : !pypto.tile<i32, [64]> to !pypto.tile<i32, [1, 64]>
+  // PYPTO: pypto.store %[[ROW]], {{.*}} : !pypto.tile<i32, [1, 64]>, memref<1x2048xi32>
+
+  %c0 = arith.constant 0 : index
+  %c64 = arith.constant 64 : index
+  %c0_i8 = arith.constant 0 : i8
+  %c0_i32 = arith.constant 0 : i32
+  %scale = arith.constant 8388608 : i32
+  %bits = npuvector.transfer_read %arg0[%c0] [%n] [%c64], %c0_i8 : memref<2048xi8>, !npuvector<?xi8>
+  %wide = npuvector.extsi %bits : !npuvector<?xi8> to !npuvector<?xi32>
+  %mask = npuvector.transfer_read %arg1[%c0] [%n] [%c64], %c0_i32 : memref<2048xi32>, !npuvector<?xi32>
+  %masked = arith.andi %wide, %mask : !npuvector<?xi32>
+  %splat = npuvector.broadcast %scale[%n] [%c64] : i32 to !npuvector<?xi32>
+  %scaled = arith.muli %masked, %splat : !npuvector<?xi32>
+  npuvector.transfer_write %scaled, %arg2[%c0] : !npuvector<?xi32>, memref<2048xi32>
   return
 }

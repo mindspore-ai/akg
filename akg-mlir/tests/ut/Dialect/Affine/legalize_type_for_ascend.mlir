@@ -207,9 +207,12 @@ func.func @test_i8_to_i64_with_compute(%arg0: memref<4xi8>, %arg1: memref<4xi64>
 // CHECK:       %[[SBF:.*]] = arith.uitofp %arg1 : i1 to f16
 // CHECK:       %[[SBW:.*]] = arith.fptosi %[[SBF]] : f16 to i32
 // CHECK:       arith.subi %{{.*}}, %[[SBW]] : i32
-// Reg-based targets extend i1/i8 -> i32 natively.
+// Reg-based targets widen i1/i8 -> i32 natively. A zero extension of a byte
+// widens signed and keeps the source bits with a wide-domain mask.
 // REG-LABEL:   func.func @test_int_ext_default(
-// REG:         arith.extui %arg0 : i8 to i32
+// REG:         %[[MASK:.*]] = arith.constant 255 : i32
+// REG:         %[[BYTE:.*]] = arith.extsi %arg0 : i8 to i32
+// REG:         arith.andi %[[BYTE]], %[[MASK]] : i32
 // REG:         arith.extsi %arg0 : i8 to i32
 // REG:         arith.extui %arg1 : i1 to i32
 // REG:         arith.extsi %arg1 : i1 to i32
@@ -219,6 +222,19 @@ func.func @test_int_ext_default(%arg0: i8, %arg1: i1) -> (i32, i32, i32, i32) {
   %2 = arith.extui %arg1 : i1 to i32
   %3 = arith.extsi %arg1 : i1 to i32
   return %0, %1, %2, %3 : i32, i32, i32, i32
+}
+
+// A 16-bit source has no FP16 bridge on non-reg-based targets, so the
+// extension stays; reg-based targets widen it natively and mask the source bits.
+// CHECK-LABEL: func.func @test_extui_i16_to_i32(
+// CHECK:       arith.extui %arg0 : i16 to i32
+// REG-LABEL: func.func @test_extui_i16_to_i32(
+// REG:       %[[MASK:.*]] = arith.constant 65535 : i32
+// REG:       %[[WIDE:.*]] = arith.extsi %arg0 : i16 to i32
+// REG:       arith.andi %[[WIDE]], %[[MASK]] : i32
+func.func @test_extui_i16_to_i32(%arg0: i16) -> i32 {
+  %0 = arith.extui %arg0 : i16 to i32
+  return %0 : i32
 }
 
 // CHECK-LABEL: func.func @test_i8_to_f32(%arg0: i8) -> f32 {
@@ -236,17 +252,20 @@ func.func @test_i8_to_f32(%arg0: i8) -> f32 {
 // Zero-extending a truncated value keeps the low bits, so the pair folds into
 // a mask in the wide domain. The narrowing hop must not survive: PyPTO has no
 // native INT32 -> INT8 conversion and legalizes it through FP16 with
-// destination saturation on, which clamps instead of truncating.
+// destination saturation on, which clamps instead of truncating. The fold is
+// plain integer arithmetic, so reg-based targets take it as well and both
+// casts of the uint8 round trip disappear.
 
 // CHECK-LABEL: func.func @test_extui_of_trunci(
 // CHECK-NOT:   arith.trunci
 // CHECK:       %[[MASK:.*]] = arith.constant 255 : i32
 // CHECK:       %[[AND:.*]] = arith.andi %arg0, %[[MASK]] : i32
 // CHECK:       return %[[AND]] : i32
-// Reg-based targets keep the native narrowing/extension pair untouched.
 // REG-LABEL: func.func @test_extui_of_trunci(
-// REG:         arith.trunci %arg0 : i32 to i8
-// REG:         arith.extui %{{.*}} : i8 to i32
+// REG-NOT:   arith.trunci
+// REG:       %[[MASK:.*]] = arith.constant 255 : i32
+// REG:       %[[AND:.*]] = arith.andi %arg0, %[[MASK]] : i32
+// REG:       return %[[AND]] : i32
 func.func @test_extui_of_trunci(%arg0: i32) -> i32 {
   %0 = arith.trunci %arg0 : i32 to i8
   %1 = arith.extui %0 : i8 to i32
@@ -264,10 +283,14 @@ func.func @test_extui_of_trunci(%arg0: i32) -> i32 {
 // CHECK:       %[[SF:.*]] = arith.sitofp %[[NARROW]] : i8 to f16
 // CHECK:       %[[SEXT:.*]] = arith.fptosi %[[SF]] : f16 to i32
 // CHECK:       return %[[AND]], %[[SEXT]] : i32, i32
+// Reg-based targets keep the native narrowing; the zero extension still folds
+// into the wide-domain mask and the signed extension reads the materialized i8.
 // REG-LABEL:   func.func @test_extui_of_trunci_multi_use(
-// REG:         arith.trunci %arg0 : i32 to i8
-// REG:         arith.extui %{{.*}} : i8 to i32
-// REG:         arith.extsi %{{.*}} : i8 to i32
+// REG:         %[[MASK:.*]] = arith.constant 255 : i32
+// REG:         %[[NARROW:.*]] = arith.trunci %arg0 : i32 to i8
+// REG:         %[[AND:.*]] = arith.andi %arg0, %[[MASK]] : i32
+// REG:         arith.extsi %[[NARROW]] : i8 to i32
+// REG:         return %[[AND]], %{{.*}} : i32, i32
 func.func @test_extui_of_trunci_multi_use(%arg0: i32) -> (i32, i32) {
   %0 = arith.trunci %arg0 : i32 to i8
   %1 = arith.extui %0 : i8 to i32
@@ -318,4 +341,20 @@ func.func @test_cmp_eq_of_trunci(%arg0: i32) -> i1 {
 func.func @test_trunc_i32_to_i8(%arg0: i32) -> i8 {
   %0 = arith.trunci %arg0 : i32 to i8
   return %0 : i8
+}
+
+// Boolean and/or runs on INT8 0/1 lanes; the two operands use different
+// extensions so the canonicalizer cannot fold the and back into i1.
+// CHECK-LABEL:   func.func @test_bool_logical_lanes(
+// CHECK:           %[[LHS:.*]] = arith.extui {{.*}} : i1 to i8
+// CHECK:           %[[RHS:.*]] = arith.extsi {{.*}} : i1 to i8
+// CHECK:           %[[AND:.*]] = arith.andi %[[LHS]], %[[RHS]] : i8
+// CHECK:           arith.sitofp %[[AND]] : i8 to f16
+// CHECK:           %[[PRED:.*]] = arith.cmpi ne, {{.*}}, {{.*}} : i32
+// CHECK:           arith.select %[[PRED]]
+func.func @test_bool_logical_lanes(%cond0: i1, %cond1: i1, %a: i32) -> i32 {
+  %and = arith.andi %cond0, %cond1 : i1
+  %zero = arith.constant 0 : i32
+  %sel = arith.select %and, %a, %zero : i32
+  return %sel : i32
 }
