@@ -67,7 +67,25 @@ Value validExtentsSource(Operation *op) {
 
 // Without an explicit reshape mapping, valid extents belong to their defining
 // tile. The flattening caller requests that shape to map the window into a row.
-ValueRange materializeValidExtents(Value value, ArrayRef<int64_t> *physical = nullptr) {
+ValueRange materializeValidExtents(Value value, ArrayRef<int64_t> *physical = nullptr);
+
+// The live region of a same-shape op is the window any of its tile operands
+// carries: the runtime demands equal valid shapes, so an operand naming none
+// is a window-less view of the same region. A select's condition never names
+// the result's region.
+static ValueRange sameShapeOperandWindow(Operation *def, Value source, ArrayRef<int64_t> *physical) {
+  if (!isSameShapeOp(def)) return {};
+  for (auto [index, operand] : llvm::enumerate(def->getOperands())) {
+    if (operand == source || !isa<TileType>(operand.getType())) continue;
+    if (index == 0 && isa<pypto::SelectOp>(def)) continue;
+    if (auto valid = materializeValidExtents(operand, physical); !valid.empty()) {
+      return valid;
+    }
+  }
+  return {};
+}
+
+ValueRange materializeValidExtents(Value value, ArrayRef<int64_t> *physical) {
   auto tile = dyn_cast<TileType>(value.getType());
   if (!tile) return {};
   if (physical) *physical = tile.getShape();
@@ -94,7 +112,12 @@ ValueRange materializeValidExtents(Value value, ArrayRef<int64_t> *physical = nu
     value.replaceAllUsesExcept(view.getResult(), view.getOperation());
     return view.getValidExtents();
   }
-  if (Value source = validExtentsSource(def)) return materializeValidExtents(source, physical);
+  if (Value source = validExtentsSource(def)) {
+    if (auto valid = materializeValidExtents(source, physical); !valid.empty()) {
+      return valid;
+    }
+    return sameShapeOperandWindow(def, source, physical);
+  }
   return {};
 }
 
@@ -491,6 +514,36 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
            result.getRank() == 2 && result.getShape().back() == 1 &&
            (result.getShape().front() == 1 || result.getShape().front() == input.getShape().front()) &&
            view.getValidExtents().empty();
+  }
+
+  // A row read off a wider tile by dropping its unit axes keeps the source
+  // window through the reshape itself, as `existingValidExtents` infers.
+  // Naming the window here would lower to a re-viewing slice that clamps it
+  // to `min(valid, extent)`, which the runtime cannot match against the
+  // plain `valid` a sibling operand of an elementwise op carries.
+  static bool dropsUnitAxesToRow(pypto::ReshapeOp view) {
+    auto source = dyn_cast<TileType>(view.getSource().getType());
+    auto result = dyn_cast<TileType>(view.getResult().getType());
+    return source && result && result.getRank() == 1 && source.getRank() > 1 &&
+           llvm::all_of(source.getShape().drop_back(), [](int64_t dim) { return dim == 1; });
+  }
+
+  // A store view spells out the live region its source chain carries: the
+  // runtime infers that region through elementwise ops and window-less
+  // reshapes, but `pl.store` needs it named. A rank-1 window raised onto a
+  // leading unit axis (the `[N] -> [1, N]` row view) names the row count 1.
+  SmallVector<Value> storeViewWindow(pypto::ReshapeOp view, ArrayRef<int64_t> original, OpBuilder &builder) {
+    if (!llvm::all_of(view->getUsers(), [](Operation *user) { return isa<pypto::StoreOp>(user); })) {
+      return {};
+    }
+    auto window = materializeValidExtents(view.getSource());
+    SmallVector<Value> raised(window.begin(), window.end());
+    if (raised.empty() || raised.size() > original.size()) return {};
+    for (size_t axis = 0; raised.size() < original.size(); ++axis) {
+      if (original[axis] != 1) return {};
+      raised.insert(raised.begin(), builder.create<arith::ConstantIndexOp>(view.getLoc(), 1));
+    }
+    return raised;
   }
 
   static bool isScalarRowStoreView(pypto::ReshapeOp view, ArrayRef<int64_t> source, ArrayRef<int64_t> target) {
@@ -981,13 +1034,19 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     if (scalarRowStoreViews.contains(view)) {
       view.getValidExtentsMutable().assign(constants(original));
     } else if (view.getValidExtents().empty() && !inheritsRowReductionValidExtents(view.getSource()) &&
-               !isSingletonColumnView(view) && !reassociatedBroadcasts.contains(view) &&
-               !inheritsLoadMatrixWindow(view, shape)) {
+               !isSingletonColumnView(view) && !dropsUnitAxesToRow(view) &&
+               !reassociatedBroadcasts.contains(view) && !inheritsLoadMatrixWindow(view, shape)) {
       auto window = loadWindows.find(view);
-      if (window == loadWindows.end()) {
-        view.getValidExtentsMutable().assign(constants(original));
-      } else {
+      if (window != loadWindows.end()) {
         view.getValidExtentsMutable().assign(window->second);
+      } else {
+        // A view feeding a store inherits the live region of its source
+        // chain; the other views stay window-less, since naming a window
+        // lowers to a re-viewing slice the runtime cannot match against a
+        // sibling's plain window.
+        auto valid = storeViewWindow(view, original, builder);
+        if (valid.empty()) valid = constants(original);
+        view.getValidExtentsMutable().assign(valid);
       }
     }
     view.getExtentsMutable().assign(constants(shape));

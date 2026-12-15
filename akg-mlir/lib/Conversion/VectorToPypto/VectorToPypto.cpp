@@ -366,29 +366,6 @@ static std::optional<SmallVector<int64_t>> allocationShapeOfLoopResult(Value v, 
   return std::nullopt;
 }
 
-/// The element-wise tile ops, casts, selects and comparisons whose
-/// allocation stays the operand's. Both the unconverted and the pypto
-/// forms appear because patterns run in arbitrary order.
-static bool keepsOperandAllocation(Operation *def) {
-  if (isa<pypto::AddOp, pypto::SubOp, pypto::MulOp, pypto::DivOp, pypto::MaximumOp, pypto::MinimumOp,
-          pypto::MaximumsOp, pypto::MinimumsOp, pypto::CastOp, pypto::AbsOp, pypto::ExpOp, pypto::LogOp,
-          pypto::SqrtOp, pypto::RsqrtOp, pypto::RecipOp, pypto::NegOp, pypto::SinOp, pypto::CosOp, arith::AddIOp,
-          arith::AddFOp, arith::MulIOp, arith::MulFOp, arith::SubIOp, arith::SubFOp, arith::DivSIOp, arith::DivUIOp,
-          arith::DivFOp, arith::MaxSIOp, arith::MinSIOp, arith::ExtFOp, arith::TruncFOp, arith::NegFOp, arith::ExtSIOp,
-          arith::ExtUIOp, arith::TruncIOp, arith::SIToFPOp, arith::UIToFPOp, arith::FPToSIOp, arith::FPToUIOp,
-          npuvector::ExtFOp, npuvector::TruncFOp, npuvector::ExtSIOp, npuvector::ExtUIOp, npuvector::TruncIOp,
-          npuvector::SIToFPOp, npuvector::UIToFPOp, npuvector::FPToSIOp, npuvector::FPToUIOp, math::AbsFOp, math::ExpOp,
-          math::LogOp, math::SqrtOp, math::RsqrtOp, math::SinOp, math::CosOp, math::RoundOp, math::FloorOp,
-          math::CeilOp>(def)) {
-    return true;
-  }
-  // Selects and comparisons keep the operands' allocation too: a dynamic
-  // tile fed through a where/select or a comparison before a dynamic
-  // reduction or store still names the read's bound.
-  return isa<pypto::SelectOp, pypto::CmpOp, npuvector::SelectOp, arith::SelectOp, npuvector::CmpIOp, npuvector::CmpFOp,
-             arith::MaximumFOp, arith::MinimumFOp>(def);
-}
-
 /// The result element size of a cast-family op (nullopt when `op` is
 /// not one): an element-wise cast keeps the operand's allocation while
 /// re-typing it, so the allocation must span whole 32-byte rows in the
@@ -683,10 +660,13 @@ static AllocationShape computeTileAllocationShape(Value v, unsigned depth) {
   if (auto loop = dyn_cast<scf::ForOp>(def)) {
     return allocationShapeOfLoopResult(v, loop, depth);
   }
-  if (keepsOperandAllocation(def)) {
-    return allocationShapeFromOperands(def, depth);
-  }
-  return std::nullopt;
+  // Everything else is an element-wise consumer of its operands -- the
+  // unconverted arith / math / npuvector forms or the converted pypto
+  // forms, selects and comparisons included, since patterns run in
+  // arbitrary order -- and keeps their allocation. The converted views
+  // never land here: a slice window is static and a reshape spells its
+  // own extents above.
+  return allocationShapeFromOperands(def, depth);
 }
 
 /// Query the source dataflow while it still carries logical valid shapes.
@@ -1207,7 +1187,8 @@ class CastToPyptoPattern : public OpConversionPattern<SourceOp> {
       rewriter.replaceOp(op, adaptor.getOperands()[0]);
       return success();
     }
-    auto castOp = rewriter.replaceOpWithNewOp<pypto::CastOp>(op, pyptoType(resultType), adaptor.getOperands()[0]);
+    Location loc = op->getLoc();
+    auto castOp = rewriter.create<pypto::CastOp>(loc, pyptoType(resultType), adaptor.getOperands()[0]);
     if constexpr (std::is_same_v<SourceOp, arith::FPToSIOp>) {
       castOp.setModeAttr(rewriter.getStringAttr("trunc"));
     } else if constexpr (std::is_same_v<SourceOp, npuvector::FPToSIOp>) {
@@ -1226,6 +1207,17 @@ class CastToPyptoPattern : public OpConversionPattern<SourceOp> {
         castOp.setSaturationModeAttr(rewriter.getStringAttr("off"));
       }
     }
+    constexpr bool isIntNarrowing =
+      std::is_same_v<SourceOp, arith::TruncIOp> || std::is_same_v<SourceOp, npuvector::TruncIOp>;
+    if constexpr (isIntNarrowing) {
+      // arith.trunci keeps the low bits (255 narrows to -1), while pl.cast
+      // saturates integer destinations by default (255 would clamp to 127).
+      castOp.setSaturationModeAttr(rewriter.getStringAttr("off"));
+    }
+    // pl.cast widens by the signedness of its source dtype, so a zero
+    // extension of a byte must be legalized before this conversion:
+    // LegalizeTypeForAscend widens it signed and masks the source bits.
+    rewriter.replaceOp(op, castOp);
     return success();
   }
 };
@@ -1665,14 +1657,6 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
     return bounds.empty() ? std::nullopt : constIndexValue(bounds.front());
   }
 
-  /// Whether `op` is a converted element-wise tile op that keeps the
-  /// producing read's allocation.
-  static bool isElementWiseTileOp(Operation *op) {
-    return isa<pypto::AddOp, pypto::SubOp, pypto::MulOp, pypto::DivOp, pypto::MaximumOp, pypto::MinimumOp,
-               pypto::MaximumsOp, pypto::MinimumsOp, pypto::AbsOp, pypto::ExpOp, pypto::LogOp, pypto::SqrtOp,
-               pypto::RsqrtOp, pypto::RecipOp, pypto::NegOp, pypto::SinOp, pypto::CosOp>(op);
-  }
-
   /// The allocation bound a broadcast names for its own result: its first
   /// `maxSizes` entry, padded to whole 32-byte rows the way the allocation
   /// will be.
@@ -1729,42 +1713,6 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
     return std::nullopt;
   }
 
-  /// Whether `op` keeps its operand's dynamic tile allocation.
-  static bool keepsTileAllocation(Operation *op) {
-    // Converted element-wise tile ops keep the read's allocation.
-    if (isElementWiseTileOp(op)) {
-      return true;
-    }
-    // Converted casts (pl.cast) keep the operand's allocation.
-    if (isa<pypto::CastOp>(op)) {
-      return true;
-    }
-    // Unconverted element-wise ops keep the read's allocation.
-    if (isa<arith::AddIOp, arith::AddFOp, arith::MulIOp, arith::MulFOp, arith::SubIOp, arith::SubFOp, arith::DivSIOp,
-            arith::DivUIOp, arith::DivFOp, arith::MaxSIOp, arith::MinSIOp, math::AbsFOp, math::ExpOp, math::LogOp,
-            math::SqrtOp, math::RsqrtOp, math::SinOp, math::CosOp, math::RoundOp, math::FloorOp, math::CeilOp>(op)) {
-      return true;
-    }
-    // Unconverted casts (arith and npuvector numeric cast families) keep the
-    // operand's allocation too: a rank-1 tile fed through truncf/sitofp/...
-    // before a dynamic store still names the read's bound.
-    if (isa<arith::ExtFOp, arith::TruncFOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::SIToFPOp,
-            arith::UIToFPOp, arith::FPToSIOp, arith::FPToUIOp, npuvector::ExtFOp, npuvector::TruncFOp,
-            npuvector::ExtSIOp, npuvector::ExtUIOp, npuvector::TruncIOp, npuvector::SIToFPOp, npuvector::UIToFPOp,
-            npuvector::FPToSIOp, npuvector::FPToUIOp>(op)) {
-      return true;
-    }
-    // Selects and comparisons keep the operands' allocation: a dynamic tile
-    // fed through a where/select (relu, masked_fill) or a comparison before
-    // a dynamic store still names the read's bound. Both the unconverted
-    // and the pypto forms appear because patterns run in arbitrary order.
-    if (isa<pypto::SelectOp, pypto::CmpOp, npuvector::SelectOp, arith::SelectOp, npuvector::CmpIOp, npuvector::CmpFOp,
-            arith::MaximumFOp, arith::MinimumFOp>(op)) {
-      return true;
-    }
-    return false;
-  }
-
   /// The statically-known allocated extent of a dynamic rank-1 tile: the
   /// tile was allocated by a `transfer_read` whose `maxSizes` bound its `?`
   /// extent, and element-wise users keep that allocation. Both the
@@ -1813,10 +1761,17 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
     if (auto reduction = dyn_cast<pypto::ReductionOp>(def)) {
       return pyptoReductionExtent(reduction, v, depth);
     }
-    if (keepsTileAllocation(def)) {
-      return operandTileExtent(def, depth);
+    // Everything else is an element-wise consumer of its operands -- the
+    // unconverted arith / math / npuvector forms or the converted pypto
+    // forms, casts, selects and comparisons included, since patterns run
+    // in arbitrary order -- and keeps the first operand's allocation. The
+    // views re-cut it (a slice window, a transposed or reshaped tile) and
+    // name no extent of their own here.
+    if (isa<npuvector::ExtractSliceOp, npuvector::TransposeOp, pypto::SliceOp, pypto::TransposeOp,
+            pypto::ReshapeOp>(def)) {
+      return std::nullopt;
     }
-    return std::nullopt;
+    return operandTileExtent(def, depth);
   }
 
   static Value rankOneStoreView(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
@@ -2791,6 +2746,48 @@ static LogicalResult materializeSingletonVector(npuvector::BroadcastOp op, Shape
   return success();
 }
 
+/// Expands the reshaped vector of a rank-1 -> rank-2 lift onto the zero
+/// carrier of the result geometry and re-views the operand or the result
+/// with the carrier's valid extents, whichever side the expand insists be
+/// provably equal.
+static Value expandOntoCarrier(Location loc, bool rowLift, Type extentType, Type resultTileType, Value carrier,
+                               Value vec, ValueRange extents, ValueRange carrierValid,
+                               ConversionPatternRewriter &rewriter) {
+  Value result;
+  if (rowLift) {
+    // A fresh `tile_full` is valid everywhere, but row expand demands
+    // provably equal valid extents between the carrier and the reshaped
+    // vector. Re-view the carrier with the broadcast's own dynamic sizes
+    // — the values the source's valid extents trace to — so the runtime's
+    // row count proof equates the two; the emitpy lowering renders the
+    // re-view as a reshape+slice sandwich.
+    if (!carrierValid.empty()) {
+      carrier =
+        rewriter
+          .create<pypto::ReshapeOp>(loc, extentType, carrier, mapped(rewriter, extents), mapped(rewriter, carrierValid))
+          .getResult();
+    }
+    result = rewriter.create<pypto::RowExpandAddOp>(loc, resultTileType, carrier, vec).getResult();
+  } else {
+    // Column expand mirrors that with one asymmetry: its codegen cannot
+    // read a pto.subview operand and materializes one into a pto.textract,
+    // whose element type A5 restricts to the fp8/f16/bf16/f32 and int8
+    // families — an i32 carrier dies right there. Feed the expand the
+    // bare tile_full (zeros everywhere, so the rows past the valid region
+    // just carry replicated columns) and re-view the expand's fresh
+    // result instead: consumers outside the tcolexpand family read
+    // subview SSAs natively.
+    result = rewriter.create<pypto::ColExpandAddOp>(loc, resultTileType, carrier, vec).getResult();
+    if (!carrierValid.empty()) {
+      result =
+        rewriter
+          .create<pypto::ReshapeOp>(loc, extentType, result, mapped(rewriter, extents), mapped(rewriter, carrierValid))
+          .getResult();
+    }
+  }
+  return result;
+}
+
 static LogicalResult materializeLiftedBroadcast(npuvector::BroadcastOp op, ShapedType resultType,
                                                 ConversionPatternRewriter &rewriter) {
   ArrayRef<int64_t> dimension = op.getDimension();
@@ -2825,58 +2822,30 @@ static LogicalResult materializeLiftedBroadcast(npuvector::BroadcastOp op, Shape
   if (failed(extents)) {
     return failure();
   }
-  // The reshaped vector: [rows, 1] for a row lift, [1, cols] for a
-  // column lift; the lifted extent names the source tile's allocated
-  // extent, falling back to an aligned bound when the allocation is
-  // not statically resolvable.
-  auto [vecType, vecExtents] = liftedVectorView(op, srcType, srcExtent, axis, *extents, rowLift, loc, rewriter);
-  Value vec = createLiftedVectorView(op, vecType, vecExtents, axis, rewriter);
-  std::string zero = isa<FloatType>(resultType.getElementType()) ? "0.0" : "0";
-  Value carrier = createTileFull(loc, pyptoExtentType(convertedResult, ValueRange(*extents)),
-                                        rewriter.getStringAttr(zero), mapped(rewriter, ValueRange(*extents)), rewriter)
-                    .getResult();
   SmallVector<Value> carrierValid = broadcastValidExtents(op, resultType, loc, rewriter);
   if (resultType.hasStaticShape()) {
     llvm::transform(resultType.getShape(), std::back_inserter(carrierValid),
                     [&](int64_t dim) -> Value { return rewriter.create<arith::ConstantIndexOp>(loc, dim); });
   }
-  Value result;
-  if (rowLift) {
-    // A fresh `tile_full` is valid everywhere, but row expand demands
-    // provably equal valid extents between the carrier and the reshaped
-    // vector. Re-view the carrier with the broadcast's own dynamic sizes
-    // — the values the source's valid extents trace to — so the runtime's
-    // row count proof equates the two; the emitpy lowering renders the
-    // re-view as a reshape+slice sandwich.
-    if (!carrierValid.empty()) {
-      carrier =
-        rewriter
-          .create<pypto::ReshapeOp>(loc, pyptoExtentType(convertedResult, ValueRange(*extents)), carrier,
-                                    mapped(rewriter, ValueRange(*extents)), mapped(rewriter, ValueRange(carrierValid)))
-          .getResult();
+  // Lifts the rank-1 source onto the result grid: the reshaped vector is
+  // [rows, 1] for a row lift, [1, cols] for a column lift, and a zero carrier
+  // of the result geometry takes the expand.
+  auto lift = [&](Type elemType) -> Value {
+    auto [vecType, vecExtents] =
+        liftedVectorView(op, srcType, srcExtent, axis, *extents, rowLift, loc, rewriter);
+    Value vec = createLiftedVectorView(op, cast<ShapedType>(vecType).clone(elemType), vecExtents, axis, rewriter);
+    std::string zero = isa<FloatType>(elemType) ? "0.0" : "0";
+    Type extentType = pyptoExtentType(convertedResult, ValueRange(*extents));
+    if (auto tile = dyn_cast<pypto::TileType>(extentType)) {
+      extentType = tile.cloneWith(std::nullopt, elemType);
     }
-    result = rewriter.create<pypto::RowExpandAddOp>(loc, pyptoType(convertedResult), carrier, mapped(rewriter, vec))
-               .getResult();
-  } else {
-    // Column expand mirrors that with one asymmetry: its codegen cannot
-    // read a pto.subview operand and materializes one into a pto.textract,
-    // whose element type A5 restricts to the fp8/f16/bf16/f32 and int8
-    // families — an i32 carrier dies right there. Feed the expand the
-    // bare tile_full (zeros everywhere, so the rows past the valid region
-    // just carry replicated columns) and re-view the expand's fresh
-    // result instead: consumers outside the tcolexpand family read
-    // subview SSAs natively.
-    result = rewriter.create<pypto::ColExpandAddOp>(loc, pyptoType(convertedResult), carrier, mapped(rewriter, vec))
-               .getResult();
-    if (!carrierValid.empty()) {
-      result =
-        rewriter
-          .create<pypto::ReshapeOp>(loc, pyptoExtentType(convertedResult, ValueRange(*extents)), result,
-                                    mapped(rewriter, ValueRange(*extents)), mapped(rewriter, ValueRange(carrierValid)))
-          .getResult();
-    }
-  }
-  rewriter.replaceOp(op, result);
+    Type resultTileType = cast<pypto::TileType>(convertedResult).cloneWith(std::nullopt, elemType);
+    Value carrier =
+        createTileFull(loc, extentType, rewriter.getStringAttr(zero), mapped(rewriter, ValueRange(*extents)), rewriter)
+            .getResult();
+    return expandOntoCarrier(loc, rowLift, extentType, resultTileType, carrier, vec, *extents, carrierValid, rewriter);
+  };
+  rewriter.replaceOp(op, lift(resultType.getElementType()));
   return success();
 }
 
@@ -3280,222 +3249,6 @@ static bool fuseTileBroadcastConsumer(Operation *op, ValueRange operands, Conver
   return TileBroadcastFusionPattern::tryFuseConsumer(op, operands, rewriter);
 }
 
-/// Rewrites a rank-1 comparison broadcast into a full-geometry
-/// comparison: `broadcast{dimension = [0]}(cmp %vec, %scalar)` lifts the
-/// comparison's tile operands to the broadcast's shape and re-creates
-/// the `pypto.cmp` there. The lift is a pure promotion — a zero tile
-/// plus the runtime's row/col expand add spells `0 + broadcast(%vec)`,
-/// which cannot change the compared values — because `pl.cmp` demands
-/// same-shaped tiles (it never broadcasts) while `pl.tile.select`
-/// demands a condition at its own geometry, so the packed predicate
-/// mask has to be rebuilt at the consumer's shape instead of broadcast.
-///
-/// The source comparison may already sit in its converted `pypto.cmp`
-/// form — the scalar-broadcast fusion runs ahead and rewrites
-/// `cmpf tile, broadcast(scalar)` onto the tile-scalar form — or still
-/// be an npuvector cmpi/cmpf; both spellings are recognized. A scalar
-/// rhs — directly or behind a scalar broadcast — passes through (it
-/// re-rides the tile-scalar `pl.tile.cmps`, and never references the
-/// broadcast result the scalar-broadcast fusion may erase); a tile rhs
-/// lifts alongside the lhs. The source comparison stays in place for
-/// its remaining users, if any.
-class BroadcastCmpMaskPattern : public OpConversionPattern<npuvector::BroadcastOp> {
- public:
-  using OpConversionPattern<npuvector::BroadcastOp>::OpConversionPattern;
-
-  /// The comparison predicate feeding the broadcast, in either spelling
-  /// (`pl.cmp`, `npuvector.cmpi/cmpf`), or none when `pl.cmp` cannot
-  /// spell it (NaN-sensitive floats). The comparison's operands ride
-  /// along as the source's first two operands.
-  static std::optional<pypto::CmpPredicate> cmpPredicateFor(Operation *source) {
-    if (auto cmp = dyn_cast<pypto::CmpOp>(source)) {
-      return cmp.getPredicate();
-    }
-    if (auto cmp = dyn_cast<npuvector::CmpIOp>(source)) {
-      if (auto code = cmpTypeCodeFor(cmp.getPredicate())) {
-        return static_cast<pypto::CmpPredicate>(*code);
-      }
-    }
-    if (auto cmp = dyn_cast<npuvector::CmpFOp>(source)) {
-      if (auto code = cmpTypeCodeFor(cmp.getPredicate())) {
-        return static_cast<pypto::CmpPredicate>(*code);
-      }
-    }
-    return std::nullopt;
-  }
-
-  /// Reshapes `tile` to `[extent, 1]` (row lift) or `[1, extent]`
-  /// (column lift) and expands it onto the zero carrier's geometry.
-  /// The reshaped vector names the source tile's allocated extent --
-  /// `pl.reshape` conserves physical elements, so the view must match
-  /// the padded bound the source's producing read or reduction
-  /// allocated. The target Tile type records those physical extents,
-  /// independently of the valid region inherited from the source.
-  static Value liftOntoCarrier(Location loc, npuvector::NPUVectorType valueTileType, Value carrier, bool rowLift,
-                               Value tile, ConversionPatternRewriter &rewriter) {
-    auto tileType = cast<ShapedType>(tile.getType());
-    int64_t bound = tileType.getDimSize(0);
-    if (auto shape = tileAllocationShape(tile); shape && shape->size() == 1 && !ShapedType::isDynamic((*shape)[0])) {
-      bound = (*shape)[0];
-    }
-    Value one = rewriter.create<arith::ConstantOp>(loc, rewriter.getIndexAttr(1));
-    Value extent = rewriter.create<arith::ConstantIndexOp>(loc, bound);
-    Type vecType;
-    SmallVector<Value> vecExtents;
-    if (rowLift) {
-      vecType = tileType.clone(SmallVector<int64_t>{ShapedType::kDynamic, 1});
-      vecExtents.push_back(extent);
-      vecExtents.push_back(one);
-    } else {
-      vecType = tileType.clone(SmallVector<int64_t>{1, ShapedType::kDynamic});
-      vecExtents.push_back(one);
-      vecExtents.push_back(extent);
-    }
-    Type elem = cast<pypto::TileType>(carrier.getType()).getElementType();
-    Value input = mapped(rewriter, tile);
-    if (elem != tileType.getElementType()) {
-      auto wide = pypto::TileType::get(rewriter.getContext(), elem, {bound});
-      input = rewriter.create<pypto::CastOp>(loc, wide, input);
-    }
-    Type viewType = cast<ShapedType>(vecType).clone(elem);
-    Value vec = rewriter.create<pypto::ReshapeOp>(loc, pyptoExtentType(viewType, ValueRange(vecExtents)),
-                                                input, mapped(rewriter, ValueRange(vecExtents)), ValueRange());
-    auto shape = cast<pypto::TileType>(carrier.getType()).getShape();
-    Type resultType = pypto::TileType::get(rewriter.getContext(), elem, shape);
-    Value expanded = rowLift
-                       ? rewriter.create<pypto::RowExpandAddOp>(loc, resultType, carrier, vec).getResult()
-                       : rewriter.create<pypto::ColExpandAddOp>(loc, resultType, carrier, vec).getResult();
-    if (elem != tileType.getElementType()) {
-      expanded = rewriter.create<pypto::CastOp>(loc, pyptoType(valueTileType, shape), expanded);
-    }
-    return expanded;
-  }
-
-  /// The aligned bound each result axis allocates (the comparison tile's
-  /// allocated extent on the lifted axis) raised onto the sibling grid:
-  /// PTOAS lays every tile in the block onto one grid, so the zero
-  /// carrier must cover the allocation that grid gives the mask's
-  /// consumers — the allocated extents of the value tiles the guarding
-  /// select combines — never the valid extents the result type carries,
-  /// or the expand below mismatches its [1, 32] view against a [2, 4]
-  /// carrier and `pl.tile.select` mismatches the tiles it guards.
-  static SmallVector<Value> cmpCarrierExtents(ShapedType resultType, npuvector::NPUVectorType lhsType, Value cmpLhs,
-                                              bool rowLift, Location loc,
-                                              ConversionPatternRewriter &rewriter) {
-    unsigned rank = resultType.getRank();
-    unsigned identityAxis = rowLift ? 0 : 1;
-    SmallVector<Value> carrierExtents;
-    for (unsigned axis = 0; axis < rank; ++axis) {
-      int64_t bound;
-      if (axis == identityAxis) {
-        // The lifted axis: the comparison tile's allocated extent,
-        // falling back to an aligned bound, so the carrier matches the
-        // reshaped vector the expand combines with it.
-        bound = lhsType.getDimSize(0);
-        if (auto shape = tileAllocationShape(cmpLhs); shape && shape->size() == 1 &&
-                                                        !ShapedType::isDynamic((*shape)[0])) {
-          bound = (*shape)[0];
-        }
-      } else {
-        bound = resultType.getDimSize(axis);
-      }
-      carrierExtents.push_back(rewriter.create<arith::ConstantIndexOp>(loc, bound));
-    }
-    return carrierExtents;
-  }
-
-  // Recompute the predicate after broadcasting its numeric input. The
-  // backend represents comparison results as packed byte masks.
-  static LogicalResult liftSingletonMask(npuvector::BroadcastOp op, ShapedType resultType,
-                                         ConversionPatternRewriter &rewriter) {
-    auto sourceType = dyn_cast<npuvector::NPUVectorType>(op.getSource().getType());
-    if (!sourceType || sourceType.getRank() != 0 || resultType.getRank() != 1 || !resultType.hasStaticShape()) {
-      return failure();
-    }
-    Operation *cmp = op.getSource().getDefiningOp();
-    auto predicate = cmp ? cmpPredicateFor(cmp) : std::nullopt;
-    if (!predicate) return failure();
-    Value rhs = cmp->getOperand(1);
-    if (auto broadcast = rhs.getDefiningOp<npuvector::BroadcastOp>()) rhs = broadcast.getSource();
-    if (!isa<FloatType, IntegerType>(rhs.getType())) return failure();
-    Value lhs = expandSingletonToVector(mapped(rewriter, cmp->getOperand(0)), op.getLoc(),
-                                         resultType.getDimSize(0), /*preserveFirstRow=*/true, rewriter);
-    if (!lhs) return failure();
-    Type maskType = pyptoType(op.getResult().getType(), cast<pypto::TileType>(lhs.getType()).getShape());
-    Value mask = rewriter.create<pypto::CmpOp>(op.getLoc(), maskType, *predicate, lhs, mapped(rewriter, rhs));
-    replaceWithPackedMask(op, mask, rewriter);
-    return success();
-  }
-
-  LogicalResult matchAndRewrite(npuvector::BroadcastOp op, npuvector::BroadcastOp::Adaptor adaptor,
-                                ConversionPatternRewriter &rewriter) const override {
-    if (succeeded(liftSingletonMask(op, cast<ShapedType>(op.getResult().getType()), rewriter))) {
-      return success();
-    }
-    ArrayRef<int64_t> dimension = op.getDimension();
-    bool rowLift = dimension.size() == 1 && dimension[0] == 0;
-    bool colLift = dimension.size() == 1 && dimension[0] == 1;
-    if (!rowLift && !colLift) {
-      return rewriter.notifyMatchFailure(op, "cmp-mask lift needs dimension = [0] or [1]");
-    }
-    auto resultType = dyn_cast<ShapedType>(op->getResult(0).getType());
-    if (!resultType || resultType.getRank() != 2 || !resultType.hasStaticShape()) {
-      return rewriter.notifyMatchFailure(op, "cmp-mask lift needs a statically-shaped rank-2 result");
-    }
-    // The comparison feeding the broadcast, in either spelling; a
-    // predicate `pl.cmp` cannot spell (NaN-sensitive floats) declines.
-    Operation *source = op.getSource().getDefiningOp();
-    std::optional<pypto::CmpPredicate> predicate = cmpPredicateFor(source);
-    if (!predicate) {
-      return rewriter.notifyMatchFailure(op, "broadcast source is not a comparison pl.cmp can spell");
-    }
-    Value cmpLhs = source->getOperand(0);
-    Value cmpRhs = source->getOperand(1);
-    auto lhsType = dyn_cast<npuvector::NPUVectorType>(cmpLhs.getType());
-    if (!lhsType || lhsType.getRank() != 1) {
-      return rewriter.notifyMatchFailure(op, "cmp-mask lift needs a rank-1 tile lhs");
-    }
-    // The lifted axis is the identity mapping, so a static mismatch is
-    // a real error.
-    if (resultType.getDimSize(rowLift ? 0 : 1) != lhsType.getDimSize(0)) {
-      return rewriter.notifyMatchFailure(op, "lifted extents do not match");
-    }
-    Location loc = op.getLoc();
-    // The value geometry: the broadcast's shape over the comparison's
-    // element type. The lift below promotes a rank-1 tile onto it.
-    auto valueTileType = cast<npuvector::NPUVectorType>(lhsType.clone(resultType.getShape()));
-    std::string zero = isa<FloatType>(lhsType.getElementType()) ? "0.0" : "0";
-    SmallVector<Value> carrierExtents =
-      cmpCarrierExtents(resultType, lhsType, cmpLhs, rowLift, loc, rewriter);
-    auto carrierType = lhsType.getElementType().isInteger(8)
-                         ? cast<npuvector::NPUVectorType>(cast<ShapedType>(valueTileType).clone(rewriter.getF16Type()))
-                         : valueTileType;
-    Value carrier =
-      createTileFull(loc, pyptoExtentType(carrierType, ValueRange(carrierExtents)),
-                            rewriter.getStringAttr(zero), mapped(rewriter, ValueRange(carrierExtents)), rewriter)
-        .getResult();
-    Value liftedLhs = liftOntoCarrier(loc, valueTileType, carrier, rowLift, cmpLhs, rewriter);
-    // A scalar rhs re-rides the tile-scalar comparison; a tile rhs lifts.
-    // A rhs that merely broadcasts a scalar passes through to that
-    // scalar: lifting the broadcast result would hang a reshape off an
-    // op the scalar-broadcast fusion erases, whichever pattern runs
-    // first.
-    Value finalRhs = cmpRhs;
-    if (auto rhsBroadcast = cmpRhs.getDefiningOp<npuvector::BroadcastOp>()) {
-      if (!isa<VectorType, npuvector::NPUVectorType, pypto::TileType>(rhsBroadcast.getSource().getType())) {
-        finalRhs = rhsBroadcast.getSource();
-      }
-    }
-    if (isa<VectorType, npuvector::NPUVectorType, pypto::TileType>(finalRhs.getType())) {
-      finalRhs = liftOntoCarrier(loc, valueTileType, carrier, rowLift, finalRhs, rewriter);
-    }
-    Type maskType = pyptoType(op->getResult(0).getType(), cast<pypto::TileType>(liftedLhs.getType()).getShape());
-    Value mask = rewriter.create<pypto::CmpOp>(loc, maskType, *predicate,
-                                               mapped(rewriter, liftedLhs), mapped(rewriter, finalRhs));
-    replaceWithPackedMask(op, mask, rewriter);
-    return success();
-  }
-};
 
 /// Fuses a scalar broadcast into every fusable consumer: `cmp pred,
 /// %tile, broadcast(%scalar)` becomes `pypto.cmp pred, %tile, %scalar`
@@ -5956,7 +5709,7 @@ static void populateTileAndControlFlowPatterns(RewritePatternSet &patterns) {
   // full-geometry condition). The benefit outranks the tile-broadcast
   // fusion so an i1 source cannot stray onto the arithmetic expand
   // family, and the always-matching fallback.
-  patterns.add<BroadcastCmpMaskPattern>(ctx, PatternBenefit(3));
+
   // Tile-broadcast fusion before the scalar-broadcast fallback: a rank-1
   // tile lifted to rank-2 by `dimension = [0]/[1]` and consumed by arith
   // add/sub/mul/div folds into the runtime-native row/col_expand family,

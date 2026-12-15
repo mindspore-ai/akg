@@ -340,6 +340,60 @@ struct ExtUIOfTruncIOpPattern : public OpRewritePattern<arith::ExtUIOp> {
   }
 };
 
+
+
+// Boolean and/or cannot stay in the i1 domain: the PyPTO backend has no BOOL
+// bitwise tile op, and a BOOL lane cannot share a carrier with the integer
+// lanes that broadcast padding produces. Widen the operands to INT8 0/1 lanes;
+// the consuming select rebuilds its predicate with `cmpi ne 0`. One operand is
+// extended with extui and the other with extsi on purpose: the canonicalizer
+// folds `and(extui, extui)` and `and(extsi, extsi)` back into an i1 and, but
+// has no rule for the mixed form.
+template <typename LogicalOp>
+struct BoolBitwiseToLanesPattern : public OpRewritePattern<LogicalOp> {
+  explicit BoolBitwiseToLanesPattern(MLIRContext *context, PatternBenefit benefit = 4)
+      : OpRewritePattern<LogicalOp>(context, benefit) {}
+
+  LogicalResult matchAndRewrite(LogicalOp op, PatternRewriter &rewriter) const override {
+    auto resultTy = dyn_cast<IntegerType>(op.getResult().getType());
+    if (!resultTy || resultTy.getWidth() != kBoolBitWidth) {
+      return failure();
+    }
+    Location loc = op.getLoc();
+    Type lanesTy = rewriter.getI8Type();
+    Value lhs = op.getLhs();
+    Value rhs = op.getRhs();
+    if (lhs.getType().isInteger(kBoolBitWidth)) {
+      lhs = rewriter.create<arith::ExtUIOp>(loc, lanesTy, lhs);
+    }
+    if (rhs.getType().isInteger(kBoolBitWidth)) {
+      rhs = rewriter.create<arith::ExtSIOp>(loc, lanesTy, rhs);
+    }
+    rewriter.replaceOpWithNewOp<LogicalOp>(op, lanesTy, lhs, rhs);
+    return success();
+  }
+};
+
+// A select condition that is not i1 carries 0/1 value lanes. Rebuild the i1
+// predicate so the mask stays usable once the lanes are widened.
+struct SelectPredicatePattern : public OpRewritePattern<arith::SelectOp> {
+  explicit SelectPredicatePattern(MLIRContext *context, PatternBenefit benefit = 6)
+      : OpRewritePattern<arith::SelectOp>(context, benefit) {}
+
+  LogicalResult matchAndRewrite(arith::SelectOp op, PatternRewriter &rewriter) const override {
+    Value condition = op.getCondition();
+    auto conditionTy = dyn_cast<IntegerType>(condition.getType());
+    if (!conditionTy || conditionTy.getWidth() == kBoolBitWidth) {
+      return failure();
+    }
+    Location loc = op.getLoc();
+    Value zero = rewriter.create<arith::ConstantOp>(loc, rewriter.getIntegerAttr(conditionTy, 0));
+    Value predicate = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, condition, zero);
+    op->setOperand(0, predicate);
+    return success();
+  }
+};
+
 struct TruncIOpPattern : public OpRewritePattern<arith::TruncIOp> {
   explicit TruncIOpPattern(MLIRContext *context, bool bridgeI32ToI8 = true, PatternBenefit benefit = 2)
       : OpRewritePattern<arith::TruncIOp>(context, benefit), bridgeI32ToI8(bridgeI32ToI8) {}
@@ -443,12 +497,30 @@ struct ExtIOpPattern : public OpRewritePattern<ExtOp> {
   explicit ExtIOpPattern(MLIRContext *context, bool bridgeToI32)
       : OpRewritePattern<ExtOp>(context, 3), bridgeToI32(bridgeToI32) {}
 
+  /// Reg-based targets widen integers natively, but by the signedness of the
+  /// tile the source maps to: a bare zero extension of a byte or a half would
+  /// come out sign-extended. Such an extension widens signed and keeps the
+  /// source bits with the same wide-domain mask the FP16 bridge uses below.
+  static bool zeroExtendsNarrowSource(bool bridgeToI32, bool isSigned, Type inTy, Type outTy) {
+    auto srcIntTy = dyn_cast<IntegerType>(inTy);
+    return !bridgeToI32 && !isSigned && srcIntTy && outTy.isInteger(kI32BitWidth) &&
+           srcIntTy.getWidth() > kBoolBitWidth && srcIntTy.getWidth() < kI32BitWidth;
+  }
+
   LogicalResult matchAndRewrite(ExtOp op, PatternRewriter &rewriter) const override {
     Value in = op.getIn();
     Type inTy = in.getType();
     Type outTy = op.getResult().getType();
     bool isBool = inTy.isInteger(kBoolBitWidth);
     bool isSigned = isa<arith::ExtSIOp>(op.getOperation());
+    if (zeroExtendsNarrowSource(bridgeToI32, isSigned, inTy, outTy)) {
+      Location loc = op.getLoc();
+      Value wide = rewriter.create<arith::ExtSIOp>(loc, outTy, in);
+      Value mask =
+        rewriter.create<arith::ConstantIntOp>(loc, (1 << cast<IntegerType>(inTy).getWidth()) - 1, kI32BitWidth);
+      rewriter.replaceOpWithNewOp<arith::AndIOp>(op, wide, mask);
+      return success();
+    }
     bool toI32 = bridgeToI32 && (isBool || inTy.isInteger(kI8BitWidth)) && outTy.isInteger(kI32BitWidth);
     bool toI64 = isSigned && inTy.isInteger(kI8BitWidth) && outTy.isInteger(kI64BitWidth);
     if (!toI32 && !toI64) {
@@ -783,12 +855,18 @@ class LegalizeTypeForAscend : public impl::LegalizeTypeForAscendBase<LegalizeTyp
     const auto *hardwareConfig = akg::findHardwareConfig(arch);
     const bool regBasedArch = hardwareConfig && hardwareConfig->isRegBasedArch;
     patterns.add<ExtIOpPattern<arith::ExtSIOp>, ExtIOpPattern<arith::ExtUIOp>>(context, !regBasedArch);
-    // The mask fold, the FP16-bridge narrowing and the compare widening only
-    // apply to non-reg-based targets; reg-based targets convert i32 <-> i8 natively.
+    // The extui(trunci) fold is plain integer arithmetic, so it applies to every
+    // target: both casts of a uint8 round trip disappear.
+    patterns.add<ExtUIOfTruncIOpPattern>(context);
+    // The FP16-bridge narrowing and the compare widening only apply to
+    // non-reg-based targets; reg-based targets convert i32 <-> i8 natively.
     if (!regBasedArch) {
-      patterns.add<ExtUIOfTruncIOpPattern>(context);
       patterns.add<LegalizeIntegerComparePattern>(context);
     }
+    // Boolean masks are widened to INT8 lanes before vectorization so the
+    // PyPTO tile ops never see BOOL bitwise lanes.
+    patterns.add<BoolBitwiseToLanesPattern<arith::AndIOp>, BoolBitwiseToLanesPattern<arith::OrIOp>>(context);
+    patterns.add<SelectPredicatePattern>(context);
     // TruncIOpPattern also legalizes bare i32 -> i8 truncation away from the
     // saturating narrowing cast, so it must run in every mode, not only I64.
     patterns.add<TruncIOpPattern>(context, !regBasedArch);
