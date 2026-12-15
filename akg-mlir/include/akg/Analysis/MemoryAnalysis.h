@@ -27,6 +27,7 @@ struct PeakAnalysisInput {
   llvm::DenseSet<scf::ForOp> unitParallelLoops;
   scf::ForOp taskPipelineRoot;
   bool enablePto = false;
+  bool singleAxisStaticLoop = false;
   bool modelPtoTileXor = false;
   bool planVecAllocations = false;
   int64_t vecUbLimitBytes = 0;

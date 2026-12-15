@@ -37,11 +37,18 @@ using llvm::SmallVector;
 namespace mlir {
 namespace autotiling {
 
+inline constexpr llvm::StringLiteral kParallelAxisAttr = "parallel__axis";
+inline constexpr llvm::StringLiteral kSingleAxisStaticLoopAttr = "akg.single_axis_static_loop";
+
 constexpr unsigned kInvalidTilingSelectorIndex = std::numeric_limits<unsigned>::max();
 
 std::string formatTilingKeySuffix(int64_t key);
 
-// Collect loops mapped to one coordinate per core. Return the root when dispatch needs multiple tasks per core.
+bool canEnableSingleAxisStaticLoop(func::FuncOp kernel);
+bool useSingleAxisStaticLoop(Operation *op);
+bool getStaticTripCount(scf::ForOp loop, int64_t &tripCount);
+
+// Collect unit-tiled IVs fixed within a task. Return the root when the dispatch loop is pipelined.
 scf::ForOp collectStaticParallelDispatch(func::FuncOp func, ArrayRef<scf::ForOp> band, ArrayRef<unsigned> outerTiles,
                                          llvm::SmallVectorImpl<scf::ForOp> &loops);
 

@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Debug.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/LLVM.h"
@@ -197,6 +199,25 @@ inline int64_t allocationUnit(Type elementType) {
 // VectorToPypto local accumulators also cover the alignment inherited from a narrower load.
 inline int64_t localTileAlignment(Type elementType) {
   return 2 * allocationUnit(elementType);
+}
+
+// Complements directly representable by a single PyPTO comparison.
+inline std::optional<arith::CmpFPredicate> inverseSelectPredicate(arith::CmpFPredicate predicate) {
+  using Pred = arith::CmpFPredicate;
+  switch (predicate) {
+    case Pred::ULT:
+      return Pred::OGE;
+    case Pred::ULE:
+      return Pred::OGT;
+    case Pred::UGT:
+      return Pred::OLE;
+    case Pred::UGE:
+      return Pred::OLT;
+    case Pred::UNE:
+      return Pred::OEQ;
+    default:
+      return std::nullopt;
+  }
 }
 }  // namespace pto
 

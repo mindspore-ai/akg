@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -85,7 +86,6 @@ static constexpr const char *kTreeLeafAttr = "leaf";
 static constexpr const char *kInnerLoopAttr = "inner";
 static constexpr const char *kDeleteLoopAttr = "delete";
 static constexpr const char *kNotInnerDimensionBroadcastLoopAttr = "not_inner_dimension_broadcast";
-static constexpr const char *kParallelAxisAttr = "parallel__axis";
 static constexpr const char *kDynamicVectorAlignUnitAttr = "dynamic_vector_align_unit";
 static constexpr const char *kDynamicVectorCaseMaxTilesAttr = "dynamic_vector_case_max_tiles";
 static constexpr int64_t kDefaultNpuCoreNum = 48;
@@ -727,7 +727,7 @@ static int64_t getNpuCoreNum(func::FuncOp funcOp) {
   return kDefaultNpuCoreNum;
 }
 
-static bool getStaticTripCount(mlir::scf::ForOp loop, int64_t &tripCount) {
+bool getStaticTripCount(mlir::scf::ForOp loop, int64_t &tripCount) {
   auto [extent, dynamicUb, dynamicLb] = getDifferenceUbAndLb(loop);
   (void)dynamicUb;
   (void)dynamicLb;
@@ -791,6 +791,27 @@ static bool isStrictPerfectLoopEdge(mlir::scf::ForOp parent, mlir::scf::ForOp ch
   return sawChild;
 }
 
+bool canEnableSingleAxisStaticLoop(func::FuncOp kernel) {
+  const char *value = std::getenv("AKG_SINGLE_AXIS_STATIC_LOOP");
+  if (!value || llvm::StringRef(value) != "1") return false;
+
+  // Static buffers can still have runtime loop bounds.
+  auto result = kernel.walk([](scf::ForOp loop) {
+    int64_t trips;
+    return getStaticTripCount(loop, trips) ? WalkResult::advance() : WalkResult::interrupt();
+  });
+  return !result.wasInterrupted();
+}
+
+bool useSingleAxisStaticLoop(Operation *op) {
+  if (!op) return false;
+  auto kernel = dyn_cast<func::FuncOp>(op);
+  if (!kernel) kernel = op->getParentOfType<func::FuncOp>();
+  return kernel && kernel->hasAttr(kSingleAxisStaticLoopAttr);
+}
+
+static bool hasStaticRoundPipeline(int64_t tasks, int64_t cores) { return tasks / cores > 1; }
+
 static void collectParallelPrefixDims(ArrayRef<mlir::scf::ForOp> band, ArrayRef<unsigned> tileSizesInt,
                                       SmallVectorImpl<unsigned> &parallelDims) {
   parallelDims.clear();
@@ -798,6 +819,8 @@ static void collectParallelPrefixDims(ArrayRef<mlir::scf::ForOp> band, ArrayRef<
     return;
   }
 
+  const bool singleAxis = useSingleAxisStaticLoop(band.front());
+  int64_t bestWork = 0;
   for (unsigned dim = 0; dim < band.size(); ++dim) {
     int64_t parallelWork = 0;
     bool isDynamicCandidate = false;
@@ -809,7 +832,16 @@ static void collectParallelPrefixDims(ArrayRef<mlir::scf::ForOp> band, ArrayRef<
     }
     bool hasNextPerfect = dim + 1 < band.size() && isStrictPerfectLoopEdge(band[dim], band[dim + 1]);
     if (!CommonUtils::loopIvFeedsIfCondition(band[dim])) {
-      parallelDims.push_back(dim);
+      // Honor the solver's choice. Manual and limited-core tiles fall back to the largest task dimension.
+      if (!singleAxis) {
+        parallelDims.push_back(dim);
+      } else if (band[dim]->hasAttr(kParallelAxisAttr)) {
+        parallelDims.assign(1, dim);
+        return;
+      } else if (parallelWork > bestWork) {
+        parallelDims.assign(1, dim);
+        bestWork = parallelWork;
+      }
     }
     if (!hasNextPerfect) {
       break;
@@ -827,6 +859,15 @@ scf::ForOp collectStaticParallelDispatch(func::FuncOp func, ArrayRef<scf::ForOp>
   collectParallelPrefixDims(band, outerTiles, dims);
   int64_t totalTiles = 1;
   const int64_t cores = getNpuCoreNum(func);
+  if (dims.size() == 1 && useSingleAxisStaticLoop(band.front())) {
+    unsigned dim = dims.front();
+    int64_t work = 0;
+    if (!getStaticParallelTileWork(band[dim], outerTiles[dim], work)) return {};
+    // Within each full round (and the separate tail), a unit dispatch tile
+    // makes this IV invariant across all serial axes in the task body.
+    if (outerTiles[dim] == 1 && band.front()->getNumResults() == 0) loops.push_back(band[dim]);
+    return hasStaticRoundPipeline(work, cores) ? band.front() : scf::ForOp{};
+  }
   for (unsigned dim : dims) {
     int64_t work = 0;
     if (!getStaticParallelTileWork(band[dim], outerTiles[dim], work)) return {};
@@ -1671,7 +1712,45 @@ static void collectParallelTileCounts(const ParallelMapTileInput &in, int64_t co
   }
 }
 
-static void createParallelMapAndTileLoop(const ParallelMapTileInput &in, ParallelMapTileOutput out) {
+static int64_t createStaticDispatch(const ParallelMapTileInput &in, ParallelMapTileOutput &out, int64_t totalTiles) {
+  OpBuilder &builder = in.builder;
+  OpBuilder::InsertionGuard guard(builder);
+  scf::ForOp root = in.band.front();
+  Location loc = root.getLoc();
+  builder.setInsertionPoint(root);
+  const int64_t cores = out.parallelUseCore;
+  Value core = getParallelMapInductionVar(out.parallelMapLoop);
+  Value zero = builder.create<arith::ConstantIndexOp>(loc, 0);
+  Value rounds = builder.create<arith::ConstantIndexOp>(loc, totalTiles / cores);
+  Value one = builder.create<arith::ConstantIndexOp>(loc, 1);
+  auto loop = builder.create<scf::ForOp>(loc, zero, rounds, one);
+  if (hasStaticRoundPipeline(totalTiles, cores)) loop->setAttr("pipeline", builder.getI64IntegerAttr(2));
+  root->moveBefore(loop.getBody()->getTerminator());
+  builder.setInsertionPoint(root);
+  auto tileMap = AffineMap::get(2, 0, builder.getAffineDimExpr(0) * cores + builder.getAffineDimExpr(1));
+  out.parallelTileCoordByDim[in.parallelDims.front()] =
+    builder.create<affine::AffineApplyOp>(loc, tileMap, ValueRange{loop.getInductionVar(), core});
+  out.parallelTileLoop = loop;
+  return totalTiles % cores;
+}
+
+// Wait until the entire band is tiled so the extra iteration includes every leaf.
+static void emitStaticDispatchTail(scf::ForOp loop, int64_t extraCores) {
+  if (!extraCores) return;
+  OpBuilder builder(loop);
+  builder.setInsertionPointAfter(loop);
+  Location loc = loop.getLoc();
+  Value core = getParallelMapInductionVar(loop->getParentOp());
+  Value limit = builder.create<arith::ConstantIndexOp>(loc, extraCores);
+  Value active = builder.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult, core, limit);
+  auto tail = builder.create<scf::IfOp>(loc, active, /*withElseRegion=*/false);
+  builder.setInsertionPointToStart(tail.thenBlock());
+  IRMapping mapping;
+  mapping.map(loop.getInductionVar(), loop.getUpperBound());
+  for (Operation &op : loop.getBody()->without_terminator()) builder.clone(op, mapping);
+}
+
+static int64_t createParallelMapAndTileLoop(const ParallelMapTileInput &in, ParallelMapTileOutput out) {
   const auto &funcOp = in.funcOp;
   const auto &band = in.band;
   const auto &parallelDims = in.parallelDims;
@@ -1686,12 +1765,12 @@ static void createParallelMapAndTileLoop(const ParallelMapTileInput &in, Paralle
   parallelUseCore = 0;
   parallelTileCoordByDim.assign(band.size(), Value());
   if (band.empty()) {
-    return;
+    return 0;
   }
 
   mlir::scf::ForOp root = band.front();
   if (root.getNumResults() != 0 && !isReductionLoopWithIterArgs(root)) {
-    return;
+    return 0;
   }
 
   OpBuilder::InsertionGuard guard(builder);
@@ -1715,18 +1794,20 @@ static void createParallelMapAndTileLoop(const ParallelMapTileInput &in, Paralle
     parallelDims.empty() ? 1 : (useRuntimeTileCounts ? coreNum : std::min<int64_t>(coreNum, totalTiles));
   parallelMapLoop = createParallelMapLoop(funcOp, root, parallelUseCore, builder);
   if (!parallelMapLoop || parallelDims.empty()) {
-    return;
+    return 0;
   }
 
   if (useRuntimeTileCounts || totalTiles <= parallelUseCore) {
     buildParallelTileCoordMap({parallelDims, tileCountsByDim, parallelMapLoop, parallelTileLoop, root, builder,
                                getParallelMapInductionVar(parallelMapLoop), useRuntimeTileCounts},
                               parallelTileCoordByDim);
-    return;
+    return 0;
   }
+  if (useSingleAxisStaticLoop(root)) return createStaticDispatch(in, out, totalTiles);
   parallelTileLoop = createParallelTileLoop({parallelMapLoop, root, totalTilesValue, parallelUseCore, builder});
   buildParallelTileCoordMap({parallelDims, tileCountsByDim, parallelMapLoop, parallelTileLoop, root, builder, Value()},
                             parallelTileCoordByDim);
+  return 0;
 }
 
 // Build the LoopBounds for a no-split origLoop at the requested level.
@@ -4591,7 +4672,7 @@ static LogicalResult applySingleLinearBandDecoupled(const SingleLinearBandParams
   Operation *parallelMapLoop = nullptr;
   mlir::scf::ForOp parallelTileLoop;
   SmallVector<Value, kSmallVectorSizeSix> parallelTileCoordByDim;
-  createParallelMapAndTileLoop(
+  int64_t extraCores = createParallelMapAndTileLoop(
     {originalKernel, band, tileSizeValues, tileSizesInt, parallelDims, useRuntimeTileCounts, builder},
     {parallelMapLoop, parallelTileLoop, parallelTileCoordByDim, parallelUseCore});
 
@@ -4603,6 +4684,7 @@ static LogicalResult applySingleLinearBandDecoupled(const SingleLinearBandParams
     return failure();
   }
 
+  emitStaticDispatchTail(parallelTileLoop, extraCores);
   return success();
 }
 
@@ -4760,7 +4842,7 @@ static LogicalResult applySingleLeafBranchBandDecoupled(const SingleLeafBranchBa
   Operation *prefixParallelMapLoop = nullptr;
   mlir::scf::ForOp prefixParallelTileLoop;
   SmallVector<Value, kSmallVectorSizeSix> prefixParallelTileCoordByDim;
-  createParallelMapAndTileLoop(
+  int64_t extraCores = createParallelMapAndTileLoop(
     {originalKernel, prefixBand, prefixTileValues, prefixTileSizesInt, prefixParallelDims, useRuntimeTileCounts,
      builder},
     {prefixParallelMapLoop, prefixParallelTileLoop, prefixParallelTileCoordByDim, prefixParallelUseCore});
@@ -4778,8 +4860,12 @@ static LogicalResult applySingleLeafBranchBandDecoupled(const SingleLeafBranchBa
     return failure();
   }
 
-  return applyLeafBandsByNodeId({originalKernel, builder, bandIdx, plan, branchRootNodeIds, tileSizeValues,
-                                 tileSizesInt, bandSize, tileLevels, useRuntimeTileCounts, nextNodeId});
+  if (failed(applyLeafBandsByNodeId({originalKernel, builder, bandIdx, plan, branchRootNodeIds, tileSizeValues,
+                                     tileSizesInt, bandSize, tileLevels, useRuntimeTileCounts, nextNodeId}))) {
+    return failure();
+  }
+  emitStaticDispatchTail(prefixParallelTileLoop, extraCores);
+  return success();
 }
 
 static LogicalResult applyAllBandsWithPlans(func::FuncOp originalKernel, OpBuilder &builder,

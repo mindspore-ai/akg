@@ -30,6 +30,7 @@
 #include <utility>
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -719,6 +720,10 @@ class MemoryPeakEstimator {
  private:
   PeakAnalysisInput input_;
   llvm::DenseSet<Operation *> hoistedOps_;
+  // Hoists that depend on the dispatch IV live before the serial loops,
+  // but still inside each pipeline stage.
+  llvm::SetVector<Operation *> taskHoists_;
+  int64_t pipelineEntry_ = 0;
   VecAllocationPlan allocationPlan_;
   using BroadcastKey = std::tuple<Block *, int64_t, int64_t, int64_t>;
   llvm::DenseMap<BroadcastKey, size_t> broadcastExpansions_;
@@ -732,10 +737,13 @@ class MemoryPeakEstimator {
   void seedVecAlignments(SmallVectorImpl<int64_t> &worklist);
   void connectPaddingOperands(OpRecord &rec, SmallVectorImpl<SmallVector<int64_t>> &edges,
                               SmallVectorImpl<int64_t> &worklist);
+  void recordScalarSelectBuffers(const OpRecord &rec, arith::SelectOp select);
   void recordAllocationConstraints(const OpRecord &rec, llvm::DenseMap<int64_t, bool> &literalNeedsTile);
   void recordOpScratch(const OpRecord &rec);
   bool hasMismatchedInputDims(Operation *op, bool transpose) const;
+  bool canHoistAfterVectorization(Operation *op, llvm::DenseMap<Value, bool> &invariant);
   void collectHoistedOps_();
+  void scheduleTaskHoists(int64_t &opTimeIndex);
   void extendLoopInvariantLifetimes_(int64_t lastOpTime);
   bool retainsLoop(scf::ForOp loop) const {
     return !input_.unitParallelLoops.contains(loop) &&
@@ -3230,7 +3238,23 @@ static bool isInScfLoopNest(Operation *op, func::FuncOp func) {
   return true;
 }
 
+bool MemoryPeakEstimator::canHoistAfterVectorization(Operation *op, llvm::DenseMap<Value, bool> &invariant) {
+  auto load = dyn_cast<memref::LoadOp>(op);
+  if (!isInScfLoopNest(op, input_.func) || (!load && !isMemoryEffectFree(op)) ||
+      !llvm::all_of(op->getOperands(), [&](Value v) { return isInvariantAfterVectorization(v, input_, invariant); })) {
+    return false;
+  }
+  if (!load) return true;
+  bool written = false;
+  input_.func.walk([&](memref::StoreOp store) { written |= store.getMemRef() == load.getMemRef(); });
+  return !written;
+}
+
 void MemoryPeakEstimator::collectHoistedOps_() {
+  scf::ForOp dispatchAxis;
+  if (input_.singleAxisStaticLoop && input_.taskPipelineRoot && !input_.unitParallelLoops.empty()) {
+    dispatchAxis = *input_.unitParallelLoops.begin();
+  }
   llvm::DenseMap<Value, bool> invariant;
   llvm::DenseSet<int64_t> foldedAxes;
   if (input_.planVecAllocations) {
@@ -3254,20 +3278,13 @@ void MemoryPeakEstimator::collectHoistedOps_() {
         })) {
       continue;
     }
-    auto load = dyn_cast<memref::LoadOp>(op);
-    if (!isInScfLoopNest(op, input_.func) || (!load && !isMemoryEffectFree(op)) ||
-        !llvm::all_of(op->getOperands(),
-                      [&](Value v) { return isInvariantAfterVectorization(v, input_, invariant); })) {
-      continue;
+    if (!canHoistAfterVectorization(op, invariant)) continue;
+    hoistedOps_.insert(op);
+    if (dispatchAxis &&
+        llvm::any_of(op->getOperands(), [&](Value v) { return CommonUtils::valueDependsOnLoopIV(v, dispatchAxis); })) {
+      taskHoists_.insert(op);
     }
-    bool written = false;
-    if (load) {
-      input_.func.walk([&](memref::StoreOp store) { written |= store.getMemRef() == load.getMemRef(); });
-    }
-    if (!written) {
-      hoistedOps_.insert(op);
-      for (Value result : op->getResults()) invariant[result] = true;
-    }
+    for (Value result : op->getResults()) invariant[result] = true;
   }
 }
 
@@ -3297,12 +3314,20 @@ void MemoryPeakEstimator::extendLoopInvariantLifetimes_(int64_t lastOpTime) {
   }
 }
 
+void MemoryPeakEstimator::scheduleTaskHoists(int64_t &opTimeIndex) {
+  pipelineEntry_ = opTimeIndex;
+  if (taskHoists_.empty()) return;
+  // Leave a slot for scratch that precedes the first hoisted instruction.
+  ++opTimeIndex;
+  for (Operation *op : taskHoists_) assignOpTimeline_(op, opTimeIndex);
+}
+
 int64_t MemoryPeakEstimator::buildBufferTimeline() {
   // Establish definition order first. Broadcast lowering resolves the actual reads before liveness is finalized.
   int64_t opTimeIndex = 0;
   collectHoistedOps_();
   for (const OpRecord &rec : perOpList_) {
-    if (hoistedOps_.contains(rec.sourceOp)) {
+    if (hoistedOps_.contains(rec.sourceOp) && !taskHoists_.contains(rec.sourceOp)) {
       assignOpTimeline_(rec.sourceOp, opTimeIndex);
     }
   }
@@ -3314,6 +3339,7 @@ int64_t MemoryPeakEstimator::buildBufferTimeline() {
   auto schedule = [&](Operation *op, const WalkStage &stage) {
     if (auto loop = dyn_cast<scf::ForOp>(op)) {
       if (input_.planVecAllocations && stage.isBeforeAllRegions()) {
+        if (loop == input_.taskPipelineRoot) scheduleTaskHoists(opTimeIndex);
         loopEntries_[loop] = opTimeIndex;
         assignForEntryTimeline_(loop, opTimeIndex);
       }
@@ -3719,7 +3745,14 @@ void MemoryPeakEstimator::recordExpansion(BroadcastKey key, AllocationTime use, 
   }
   bool inserted = pair == broadcastExpansions_.end();
   if (inserted) pair = broadcastExpansions_.try_emplace(key, allocationPlan_.buffers.size()).first;
-  AllocationTime expand = hoist ? AllocationTime{loopEntries_.lookup(hoist), -2, hoistedCounts_[hoist], 0} : use;
+  AllocationTime expand = use;
+  if (hoist) {
+    // A kernel-invariant expansion can still be shared across both stages.
+    auto source = bufferInfoList_[sourceIndex].originalValue;
+    bool shared = hoist == input_.taskPipelineRoot && !taskHoists_.contains(source.getDefiningOp());
+    int64_t entry = shared ? pipelineEntry_ : loopEntries_.lookup(hoist);
+    expand = {entry, -2, hoistedCounts_[hoist], 0};
+  }
   --expand.back();
   AllocationTime zero = expand;
   --zero.back();
@@ -4248,7 +4281,8 @@ bool MemoryPeakEstimator::usesScalarSelect(const OpRecord &rec) const {
     return false;
   }
   return isa_and_nonnull<arith::CmpFOp>(select.getCondition().getDefiningOp()) &&
-         isConstantSsaValue(select.getFalseValue()) && !isConstantSsaValue(select.getTrueValue()) &&
+         (input_.singleAxisStaticLoop || isConstantSsaValue(select.getFalseValue())) &&
+         (isConstantSsaValue(select.getFalseValue()) != isConstantSsaValue(select.getTrueValue())) &&
          positiveDimLoopIndicesPrefix(bufferInfoList_[rec.outputBufferIndex].dimLoopIndices).size() == 1;
 }
 
@@ -4377,6 +4411,26 @@ static Value nonAliasingOperand(Operation *op) {
   return {};
 }
 
+void MemoryPeakEstimator::recordScalarSelectBuffers(const OpRecord &rec, arith::SelectOp select) {
+  const auto time = rec.opTimeIndex;
+  const auto bits = bufferInfoList_[rec.outputBufferIndex].totalBufferSize;
+  auto cmp = select.getCondition().getDefiningOp<arith::CmpFOp>();
+  const bool invertMask = isConstantSsaValue(select.getTrueValue()) &&
+                          !(cmp.getLhs().getType().isF32() && akg::pto::inverseSelectPredicate(cmp.getPredicate()));
+  if (invertMask) {
+    // invertMask uses two INT32 tiles for an inner select before the data select.
+    for (int phase : {-4, -3}) {
+      allocationPlan_.buffers.push_back({bits, allocationTime(time, phase), allocationTime(time, -2)});
+    }
+  }
+  const AllocationId workspace{bufferInfoList_.size() + rec.Index, false};
+  allocationPlan_.root({rec.outputBufferIndex, false}).forbiddenAliases.push_back(workspace);
+  allocationPlan_.buffers.push_back({bits, allocationTime(time, -2), allocationTime(time)});
+  // LowerCompositeOps requires a distinct 64-byte workspace for tile.sel.
+  allocationPlan_.buffers.push_back(
+    {64 * akg::kNpuBitsPerByte, allocationTime(time, invertMask ? -3 : -1), allocationTime(time), {}, workspace});
+}
+
 void MemoryPeakEstimator::recordAllocationConstraints(const OpRecord &rec,
                                                       llvm::DenseMap<int64_t, bool> &literalNeedsTile) {
   auto *op = rec.sourceOp;
@@ -4399,15 +4453,9 @@ void MemoryPeakEstimator::recordAllocationConstraints(const OpRecord &rec,
   Value operand;
   if (scalarSelect) {
     if (rec.opTimeIndex < 0) return;
-    operand = cast<arith::SelectOp>(op).getCondition();
-    const auto time = rec.opTimeIndex;
-    const AllocationId workspace{bufferInfoList_.size() + rec.Index, false};
-    allocationPlan_.root({rec.outputBufferIndex, false}).forbiddenAliases.push_back(workspace);
-    allocationPlan_.buffers.push_back(
-      {bufferInfoList_[rec.outputBufferIndex].totalBufferSize, allocationTime(time, -2), allocationTime(time)});
-    // LowerCompositeOps requires a distinct 64-byte workspace for tile.sel.
-    allocationPlan_.buffers.push_back(
-      {64 * akg::kNpuBitsPerByte, allocationTime(time, -1), allocationTime(time), {}, workspace});
+    auto select = cast<arith::SelectOp>(op);
+    operand = select.getCondition();
+    recordScalarSelectBuffers(rec, select);
   } else {
     operand = nonAliasingOperand(op);
   }
@@ -4438,7 +4486,7 @@ void MemoryPeakEstimator::recordOpScratch(const OpRecord &rec) {
 
 void MemoryPeakEstimator::expandTaskPipelineAllocations() {
   auto root = input_.taskPipelineRoot;
-  const auto entry = allocationTime(loopEntries_.lookup(root));
+  const auto entry = allocationTime(pipelineEntry_);
   const auto exit = loopExitTime(root);
   auto &buffers = allocationPlan_.buffers;
   const size_t count = buffers.size();
@@ -4528,6 +4576,9 @@ void MemoryPeakEstimator::run(PeakAnalysisResult &out) {
   invalidateFullyInlinedBrcCstBuffers_();
   computeBufferLifetimes(lastTime);
   out.hasVecAllocations = input_.taskPipelineRoot || !rowReductions_.empty() || !broadcastExpansions_.empty();
+  if (input_.singleAxisStaticLoop && input_.planVecAllocations && !out.hasVecAllocations) {
+    out.hasVecAllocations = llvm::any_of(perOpList_, [this](const OpRecord &rec) { return usesScalarSelect(rec); });
+  }
   if (out.hasVecAllocations) {
     out.PeakBits = planVecAllocations();
   } else {

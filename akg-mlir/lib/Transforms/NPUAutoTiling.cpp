@@ -24,6 +24,7 @@
 #include "akg/Analysis/LoopTiling.h"
 #include "akg/Utils/AnalysisCommon.hpp"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -54,7 +55,7 @@
 #define DEBUG_TYPE "npu-auto-tiling"
 
 namespace mlir {
-#define GEN_PASS DECL_NPUAUTOTILING
+#define GEN_PASS_DECL_NPUAUTOTILING
 #define GEN_PASS_DEF_NPUAUTOTILING
 #include "akg/Transforms/Passes.h.inc"
 
@@ -286,6 +287,14 @@ class TilingBase {
     tilingInfo_.isStaticShape = tilingInfo_.analyzeInputShapeStatic(originalKernel_);
 
     if (tilingInfo_.isStaticShape) {
+      // Dynamic host/device tiling keeps its original multi-axis policy.
+      const auto policy = autotiling::kSingleAxisStaticLoopAttr;
+      const bool addPolicy =
+        !originalKernel_->hasAttr(policy) && autotiling::canEnableSingleAxisStaticLoop(originalKernel_);
+      if (addPolicy) originalKernel_->setAttr(policy, builder.getUnitAttr());
+      auto restorePolicy = llvm::make_scope_exit([&] {
+        if (addPolicy) originalKernel_->removeAttr(policy);
+      });
       tilingInfo_.tilingStructSize = 1;
       if (failed(applyStaticTilingWithoutAnyTilingFunc(builder))) {
         return failure();
