@@ -62,6 +62,9 @@ def torch_normalize_dtype(dtype):
     """Normalize a torch dtype string to a standard form."""
     if dtype in ("int1", "i1"):
         return "bool"
+    if dtype == "bfloat16":
+        from ml_dtypes import bfloat16  # pylint: disable=import-outside-toplevel
+        return bfloat16
     return dtype
 
 

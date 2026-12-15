@@ -877,9 +877,9 @@ def gen_json_data(op_desc, with_compute=True, input_for_mod=None):
     printer.out("from akg.utils.op_dsl import *", False)
     if infos.get('bfloat16', False):
         printer.out("try:", True)
-        printer.out("    from bfloat16 import bfloat16", True)
+        printer.out("    from ml_dtypes import bfloat16", True)
         printer.out("except ImportError as err:", True)
-        printer.out("    raise ImportError(\"bfloat16 is not installed, install it first.\") from err", True)
+        printer.out("    raise ImportError(\"ml_dtypes is not installed, install it first.\") from err", True)
     printer.out("def get_expect(input_dict, expect):", True)
     for command in commands:
         single_commands = command.split("\n")
