@@ -488,6 +488,8 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
   SmallVector<int64_t> bounds;
   SmallVector<std::pair<unsigned, int64_t>> requiredAlignments;
   SmallVector<pypto::ReductionOp> rowReductions;
+  // Casts sitting on a row reduction's keepdim column (see solveShapes).
+  SmallVector<pypto::CastOp> keepdimCasts;
 
   unsigned root(unsigned axis) {
     while (parents[axis] != axis) {
@@ -891,8 +893,12 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       Type element = type.getElementType();
       if (!TileType::isValidElementType(element)) continue;
       unsigned last = root(axes[value].back());
-      // A row reduction's keepdim column is not a contiguous allocation axis.
-      if (isa<pypto::CastOp>(op) && rowKeepDims[last]) continue;
+      // A row reduction's keepdim column is not a contiguous allocation axis;
+      // such a cast gets its rows extended right before it instead.
+      if (isa<pypto::CastOp>(op) && rowKeepDims[last]) {
+        keepdimCasts.push_back(cast<pypto::CastOp>(op));
+        continue;
+      }
       int64_t unit = allocationUnit(element);
       alignment[last] = std::max(alignment[last], unit);
       bool canRound = !isa<pypto::TileFullOp>(op) || type.hasStaticShape();
@@ -1266,6 +1272,47 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     view.getSourceMutable().set(cropped);
   }
 
+  // The live row window of a value produced from a row reduction: the
+  // reduction keeps the input's row window, and same-shape ops and reshapes
+  // pass it through.
+  ValueRange rowReductionWindow(Value value) {
+    while (value) {
+      Operation *def = value.getDefiningOp();
+      if (auto reduction = dyn_cast_or_null<pypto::ReductionOp>(def))
+        return materializeValidExtents(reduction.getVector());
+      if (auto reshape = dyn_cast_or_null<pypto::ReshapeOp>(def)) {
+        value = reshape.getSource();
+        continue;
+      }
+      value = validExtentsSource(def);
+    }
+    return {};
+  }
+
+  // The cast backend converts a row reduction's keepdim column through a
+  // row-major [1, R] temp whose single row is the R result rows, so R must
+  // fill 32 bytes in the target dtype (16 rows for bf16). The column itself
+  // cannot grow (keepdim), so the rows are extended right before the cast and
+  // the result is re-viewed with the live window, which fillpad_expand drops.
+  void expandKeepdimCastOperand(pypto::CastOp castOp) {
+    auto source = cast<pypto::TileType>(castOp.getSource().getType());
+    auto target = cast<pypto::TileType>(castOp.getResult().getType());
+    int64_t rows = allocationUnit(target.getElementType());
+    ValueRange window = rowReductionWindow(castOp.getSource());
+    if (source.getShape().front() >= rows || window.size() != 2) return;
+    OpBuilder builder(castOp);
+    auto loc = castOp.getLoc();
+    auto expanded = TileType::get(&getContext(), source.getElementType(), {rows, 1});
+    castOp.getSourceMutable().set(
+      builder.create<pypto::FillPadExpandOp>(loc, expanded, castOp.getSource(), builder.getStringAttr("zero")));
+    castOp.getResult().setType(TileType::get(&getContext(), target.getElementType(), {rows, 1}));
+    builder.setInsertionPointAfter(castOp);
+    auto live =
+      builder.create<pypto::ReshapeOp>(loc, castOp.getResult().getType(), castOp.getResult(), ValueRange{},
+                                       ValueRange{window.front(), builder.create<arith::ConstantIndexOp>(loc, 1)});
+    castOp.getResult().replaceAllUsesExcept(live, live.getOperation());
+  }
+
   void runOnOperation() override {
     shapes.clear();
     axes.clear();
@@ -1278,6 +1325,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     bounds.clear();
     requiredAlignments.clear();
     rowReductions.clear();
+    keepdimCasts.clear();
     isolateAccumulatorInitializers();
     // Full tiles allocate private storage and have no observable unused results.
     getOperation().walk([](pypto::TileFullOp full) {
@@ -1309,6 +1357,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       signalPassFailure();
       return;
     }
+    for (auto cast : keepdimCasts) expandKeepdimCastOperand(cast);
     for (auto reduction : rowReductions) rewriteRowReductionScratch(reduction);
     getOperation().walk([&](pypto::ReductionOp reduction) {
       auto input = dyn_cast<TileType>(reduction.getVector().getType());
