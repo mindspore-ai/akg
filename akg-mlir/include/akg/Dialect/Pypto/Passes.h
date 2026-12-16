@@ -23,6 +23,7 @@
 
 namespace mlir {
 std::unique_ptr<Pass> createPyptoAlignShapePass();
+std::unique_ptr<Pass> createPyptoSinkTilePass();
 
 #define GEN_PASS_REGISTRATION
 #include "akg/Dialect/Pypto/Passes.h.inc"

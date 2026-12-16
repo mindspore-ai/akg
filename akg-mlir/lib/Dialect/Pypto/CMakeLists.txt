@@ -2,6 +2,7 @@ add_subdirectory(IR)
 
 add_mlir_dialect_library(AKGPyptoPasses
   Transforms/PyptoAlignShape.cpp
+  Transforms/PyptoSinkTile.cpp
 
   DEPENDS
   AKGPyptoPassIncGen
