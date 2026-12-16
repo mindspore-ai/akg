@@ -14,10 +14,12 @@
  * limitations under the License.
  */
 
-#include "akg/Dialect/Pypto/Transforms/PyptoNormalizeTileRank.h"
+#include "akg/Dialect/Pypto/Passes.h"
 
 #include "akg/Dialect/Pypto/IR/PyptoOps.h"
 #include "akg/Dialect/Pypto/IR/PyptoTypes.h"
+#include "akg/Utils/AnalysisForNpu.hpp"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
@@ -100,16 +102,44 @@ static void foldInvertedSelect(pypto::SelectOp select) {
   if (lanes->use_empty()) lanes.erase();
 }
 
+// Materialize at the use so main and tail TSELs can reuse the literal tile.
+static void materializeSelectLiteral(pypto::SelectOp select) {
+  auto literal = select.getFalseValue().getDefiningOp<pypto::ConstantOp>();
+  if (!literal) return;
+  auto tile = cast<TileType>(select.getResult().getType());
+  Type element = tile.getElementType();
+  if (select.getTrueValue().getType() != tile || literal.getType() != element ||
+      !(element.isF32() || element.isInteger(32)) || tile.getShape().back() <= 0)
+    return;
+
+  // Match the data window on padded tails and reduced rows.
+  auto width = pypto::getTileValidWidth(select.getTrueValue(), tile.getShape().back());
+  if (failed(width)) return;
+  OpBuilder builder(select);
+  auto loc = select.getLoc();
+  Value full = builder.create<pypto::TileFullOp>(loc, tile, literal.getValueAttr(), ValueRange{});
+  auto constant = *width ? width->getDefiningOp<arith::ConstantIndexOp>() : nullptr;
+  if (*width && (!constant || constant.value() != tile.getShape().back())) {
+    Value one = builder.create<arith::ConstantIndexOp>(loc, 1);
+    full = builder.create<pypto::ReshapeOp>(loc, tile, full, ValueRange{}, ValueRange{one, *width});
+  }
+  select.getFalseValueMutable().assign(full);
+  if (literal->use_empty()) literal.erase();
+}
+
 struct PyptoNormalizeTileRankPass : impl::PyptoNormalizeTileRankBase<PyptoNormalizeTileRankPass> {
+  explicit PyptoNormalizeTileRankPass(const std::string &arch) : config(akg::findHardwareConfig(arch)) {}
+
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<pypto::PyptoDialect>();
+    registry.insert<pypto::PyptoDialect, arith::ArithDialect>();
   }
 
   void runOnOperation() override {
     func::FuncOp func = getOperation();
     func.walk([](pypto::SelectOp select) { foldInvertedSelect(select); });
 
-    func.walk([](Operation *op) {
+    const bool materialize = config && !config->isRegBasedArch;
+    func.walk([materialize](Operation *op) {
       if (!isa_and_nonnull<pypto::PyptoDialect>(op->getDialect())) {
         return;
       }
@@ -121,16 +151,23 @@ struct PyptoNormalizeTileRankPass : impl::PyptoNormalizeTileRankBase<PyptoNormal
         return;
       }
 
+      // Test the original result rank before promotion.
+      auto select = dyn_cast<pypto::SelectOp>(op);
+      const bool promotedSelect = materialize && select && isRankOneTile(select.getResult());
       promoteTileOperands(op);
       promoteResultTypes(op);
+      if (promotedSelect) materializeSelectLiteral(select);
     });
   }
+
+ private:
+  const akg::HardwareConfig *config;
 };
 
 }  // namespace
 
-std::unique_ptr<OperationPass<func::FuncOp>> createPyptoNormalizeTileRankPass() {
-  return std::make_unique<PyptoNormalizeTileRankPass>();
+std::unique_ptr<OperationPass<func::FuncOp>> createPyptoNormalizeTileRankPass(const std::string &arch) {
+  return std::make_unique<PyptoNormalizeTileRankPass>(arch);
 }
 
 }  // namespace mlir

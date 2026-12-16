@@ -158,6 +158,7 @@ struct OpRecord {
   int64_t opTimeIndex = -1;
   SmallVector<int64_t, 1> expandedInputs;
   unsigned ptoXorTempTiles = 0;
+  bool selectLiteralTile = false;
   bool isVirtualOp = false;
   llvm::SmallVector<int64_t> VirtualopIndexes;
   int64_t opType = -1;
@@ -737,7 +738,7 @@ class MemoryPeakEstimator {
   void seedVecAlignments(SmallVectorImpl<int64_t> &worklist);
   void connectPaddingOperands(OpRecord &rec, SmallVectorImpl<SmallVector<int64_t>> &edges,
                               SmallVectorImpl<int64_t> &worklist);
-  void recordScalarSelectBuffers(const OpRecord &rec, arith::SelectOp select);
+  void recordScalarSelectBuffers(const OpRecord &rec);
   void recordAllocationConstraints(const OpRecord &rec, llvm::DenseMap<int64_t, bool> &literalNeedsTile);
   void recordOpScratch(const OpRecord &rec);
   bool hasMismatchedInputDims(Operation *op, bool transpose) const;
@@ -828,7 +829,6 @@ class MemoryPeakEstimator {
   void expandTaskPipelineAllocations();
   void recordVecBuffer(const BufferInfo &info);
   void computeBufferLifetimes(int64_t lastOpTime);
-  bool usesScalarSelect(const OpRecord &rec) const;
   void recordRowReductionBuffers(const OpRecord &rec, scf::ForOp loop);
   void recordReductionSeed(scf::ForOp loop, BlockArgument arg, const BufferInfo &info, int64_t entry);
   void invalidateFullyInlinedBrcCstBuffers_();
@@ -2833,7 +2833,7 @@ void MemoryPeakEstimator::initPerOpForGenericOp_(Operation *op) {
 
     InferOutputBufferShape_(outputBufferInfo, op, rec);
     outputBufferInfo.elementType = output.getType();
-    if (input_.modelPtoTileXor) modelPtoXorOperands(rec, outputBufferInfo, bufferInfoList_);
+    if (input_.ptoArch == PtoArch::Vector) modelPtoXorOperands(rec, outputBufferInfo, bufferInfoList_);
     outputBufferInfo.originalValue = output;
     outputBufferInfo.totalBufferSize = totalBitsfromBuffer(outputBufferInfo);
 
@@ -3402,6 +3402,22 @@ static int64_t getExtraBufferSizeBitsForArithSelect(arith::SelectOp selectOp) {
   return numElemsPerStride * static_cast<int64_t>(srcBitWidth);
 }
 
+static bool isPromotedScalarSelect(arith::SelectOp select, const BufferInfo &output) {
+  Type type = select.getType();
+  return (type.isF32() || type.isInteger(32)) &&
+         isa_and_nonnull<arith::CmpIOp, arith::CmpFOp>(select.getCondition().getDefiningOp()) &&
+         isConstantSsaValue(select.getTrueValue()) != isConstantSsaValue(select.getFalseValue()) &&
+         positiveDimLoopIndicesPrefix(output.dimLoopIndices).size() == 1;
+}
+
+// An FP predicate without a single-instruction inverse leaves the literal
+// on the true branch after NormalizeTileRank folds the inverted mask. This uses TSEL even on A5.
+static bool needsTrueLiteralTile(arith::SelectOp select) {
+  auto cmp = select.getCondition().getDefiningOp<arith::CmpFOp>();
+  return cmp && isConstantSsaValue(select.getTrueValue()) &&
+         !(cmp.getLhs().getType().isF32() && akg::pto::inverseSelectPredicate(cmp.getPredicate()));
+}
+
 void MemoryPeakEstimator::modelSelectBuffer(OpRecord &opRecord, arith::SelectOp selectOp) {
   if (input_.enablePto && opRecord.outputBufferIndex >= 0) {
     const auto &output = bufferInfoList_[opRecord.outputBufferIndex];
@@ -3415,6 +3431,14 @@ void MemoryPeakEstimator::modelSelectBuffer(OpRecord &opRecord, arith::SelectOp 
                                               akg::pto::allocationUnit(output.elementType));
         }
       }
+    }
+    if (input_.ptoArch != PtoArch::Unknown && isPromotedScalarSelect(selectOp, output)) {
+      // The Vec planner places the TSEL literal at its use once main/tail sizes are known.
+      opRecord.selectLiteralTile = input_.ptoArch == PtoArch::Vector;
+      if (input_.ptoArch == PtoArch::Register && needsTrueLiteralTile(selectOp))
+        opRecord.extraBufferSizes.push_back(output.totalBufferSize);
+      opRecord.extraBufferSizes.push_back((opRecord.selectLiteralTile ? 2 : 1) * kVectorBlockSizeBit);
+      return;
     }
   }
   const int64_t selectExtraBits = getExtraBufferSizeBitsForArithSelect(selectOp);
@@ -4092,6 +4116,18 @@ void MemoryPeakEstimator::invalidateFullyInlinedBrcCstBuffers_() {
         continue;
       }
       hasUsage = true;
+      // Integer min/max still consume a tile when select folds the same literal.
+      if (input_.planVecAllocations &&
+          isa<arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp, arith::MinUIOp>(rec.sourceOp)) {
+        auto &info = bufferInfoList_[brcCstBufIdx];
+        auto loop = broadcastHoistLoop(rec.sourceOp->getParentOfType<scf::ForOp>(), info.originalValue);
+        if (loop && retainsLoop(loop)) {
+          info.allocTime = loopEntries_.lookup(loop);
+          allocationPlan_.root({brcCstBufIdx, false}).lastUse = allocationTime(loopExitTime(loop));
+        }
+        allUsagesInlineBroadcast = false;
+        break;
+      }
       if (!isKillBrcCst(*this, rec.sourceOp, rec, brcCstBufIdx, bufferInfoList_)) {
         allUsagesInlineBroadcast = false;
         break;
@@ -4275,17 +4311,6 @@ static int64_t computeVecAllocationFootprint(SmallVectorImpl<VecAllocation> &all
   return std::min(whole, packVecAllocations(allocations, true));
 }
 
-bool MemoryPeakEstimator::usesScalarSelect(const OpRecord &rec) const {
-  auto select = dyn_cast_or_null<arith::SelectOp>(rec.sourceOp);
-  if (!select || rec.outputBufferIndex < 0 || !select.getType().isF32()) {
-    return false;
-  }
-  return isa_and_nonnull<arith::CmpFOp>(select.getCondition().getDefiningOp()) &&
-         (input_.singleAxisStaticLoop || isConstantSsaValue(select.getFalseValue())) &&
-         (isConstantSsaValue(select.getFalseValue()) != isConstantSsaValue(select.getTrueValue())) &&
-         positiveDimLoopIndicesPrefix(bufferInfoList_[rec.outputBufferIndex].dimLoopIndices).size() == 1;
-}
-
 // A trailing-axis transfer from a rank-two memref keeps the leading unit
 // dimension when its single user is the row reduction.
 static bool hasPaddedRowLoad(const OpRecord &rec, scf::ForOp loop) {
@@ -4411,38 +4436,28 @@ static Value nonAliasingOperand(Operation *op) {
   return {};
 }
 
-void MemoryPeakEstimator::recordScalarSelectBuffers(const OpRecord &rec, arith::SelectOp select) {
+void MemoryPeakEstimator::recordScalarSelectBuffers(const OpRecord &rec) {
   const auto time = rec.opTimeIndex;
   const auto bits = bufferInfoList_[rec.outputBufferIndex].totalBufferSize;
-  auto cmp = select.getCondition().getDefiningOp<arith::CmpFOp>();
-  const bool invertMask = isConstantSsaValue(select.getTrueValue()) &&
-                          !(cmp.getLhs().getType().isF32() && akg::pto::inverseSelectPredicate(cmp.getPredicate()));
-  if (invertMask) {
-    // invertMask uses two INT32 tiles for an inner select before the data select.
-    for (int phase : {-4, -3}) {
-      allocationPlan_.buffers.push_back({bits, allocationTime(time, phase), allocationTime(time, -2)});
-    }
-  }
   const AllocationId workspace{bufferInfoList_.size() + rec.Index, false};
   allocationPlan_.root({rec.outputBufferIndex, false}).forbiddenAliases.push_back(workspace);
   allocationPlan_.buffers.push_back({bits, allocationTime(time, -2), allocationTime(time)});
   // LowerCompositeOps requires a distinct 64-byte workspace for tile.sel.
   allocationPlan_.buffers.push_back(
-    {64 * akg::kNpuBitsPerByte, allocationTime(time, invertMask ? -3 : -1), allocationTime(time), {}, workspace});
+    {2 * kVectorBlockSizeBit, allocationTime(time, -1), allocationTime(time), {}, workspace});
 }
 
 void MemoryPeakEstimator::recordAllocationConstraints(const OpRecord &rec,
                                                       llvm::DenseMap<int64_t, bool> &literalNeedsTile) {
   auto *op = rec.sourceOp;
   if (!op) return;
-  const bool scalarSelect = usesScalarSelect(rec);
   const bool scalarBinary = isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp>(op) &&
                             !op->hasAttr(kReductionAxesStr) &&
                             llvm::count_if(op->getOperands(), isConstantSsaValue) == 1;
   for (int64_t id : rec.inputBufferIndexes) {
     Value value = bufferInfoList_[id].originalValue;
     if (!value || !isConstantSsaValue(value)) continue;
-    if (!isa<arith::CmpFOp>(op)) literalNeedsTile[id] |= !(scalarSelect || scalarBinary);
+    if (!isa<arith::CmpFOp>(op)) literalNeedsTile[id] |= !(rec.selectLiteralTile || scalarBinary);
   }
   if (rec.outputBufferIndex < 0 || rec.isVirtualOp) return;
   if (rec.ptoXorTempTiles) {
@@ -4451,11 +4466,10 @@ void MemoryPeakEstimator::recordAllocationConstraints(const OpRecord &rec,
     return;
   }
   Value operand;
-  if (scalarSelect) {
+  if (rec.selectLiteralTile) {
     if (rec.opTimeIndex < 0) return;
-    auto select = cast<arith::SelectOp>(op);
-    operand = select.getCondition();
-    recordScalarSelectBuffers(rec, select);
+    operand = cast<arith::SelectOp>(op).getCondition();
+    recordScalarSelectBuffers(rec);
   } else {
     operand = nonAliasingOperand(op);
   }
@@ -4466,7 +4480,7 @@ void MemoryPeakEstimator::recordAllocationConstraints(const OpRecord &rec,
 
 void MemoryPeakEstimator::recordOpScratch(const OpRecord &rec) {
   const int64_t time = rec.opTimeIndex;
-  if (usesScalarSelect(rec)) return;
+  if (rec.selectLiteralTile) return;
   if (auto loop = rowReductions_.lookup(rec.Index)) {
     recordRowReductionBuffers(rec, loop);
     return;
@@ -4576,8 +4590,8 @@ void MemoryPeakEstimator::run(PeakAnalysisResult &out) {
   invalidateFullyInlinedBrcCstBuffers_();
   computeBufferLifetimes(lastTime);
   out.hasVecAllocations = input_.taskPipelineRoot || !rowReductions_.empty() || !broadcastExpansions_.empty();
-  if (input_.singleAxisStaticLoop && input_.planVecAllocations && !out.hasVecAllocations) {
-    out.hasVecAllocations = llvm::any_of(perOpList_, [this](const OpRecord &rec) { return usesScalarSelect(rec); });
+  if (input_.planVecAllocations && !out.hasVecAllocations) {
+    out.hasVecAllocations = llvm::any_of(perOpList_, [](const OpRecord &rec) { return rec.selectLiteralTile; });
   }
   if (out.hasVecAllocations) {
     out.PeakBits = planVecAllocations();

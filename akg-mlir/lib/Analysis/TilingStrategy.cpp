@@ -956,7 +956,7 @@ using TransposeVectorInfos = SmallVector<TransposeVectorInfo, kSmallVectorSizeZe
 
 struct NpuBandContext {
   bool enablePto{false};
-  bool useVecAllocationModel{false};
+  PtoArch ptoArch{PtoArch::Unknown};
   int64_t vecUbLimitBytes{0};
   func::FuncOp func;
   size_t bandIdx{0};
@@ -2026,7 +2026,7 @@ NpuBandContext buildNpuBandContext(const NpuModelGraphPtr &npuGraph, size_t band
   if (ctx.enablePto) {
     if (const auto *config = akg::findHardwareConfig(npuGraph->arch)) {
       ctx.vecUbLimitBytes = std::min<int64_t>(ctx.vecUbLimitBytes, config->vecUbLimitBytes);
-      ctx.useVecAllocationModel = !config->isRegBasedArch;
+      ctx.ptoArch = config->isRegBasedArch ? PtoArch::Register : PtoArch::Vector;
     }
   }
   ctx.graphTemplate = npuGraph->graphTemplate;
@@ -2366,9 +2366,9 @@ PeakAnalysisResult computeVectorPeakReserve(const NpuBandContext &ctx, ArrayRef<
   input.func = ctx.func;
   input.enablePto = ctx.enablePto;
   input.singleAxisStaticLoop = useSingleAxisStaticLoop(ctx.func);
-  input.modelPtoTileXor = ctx.useVecAllocationModel;
+  input.ptoArch = ctx.ptoArch;
   input.vecUbLimitBytes = ctx.vecUbLimitBytes;
-  input.planVecAllocations = ctx.useVecAllocationModel && !ctx.hasDynamicAxis &&
+  input.planVecAllocations = ctx.ptoArch == PtoArch::Vector && !ctx.hasDynamicAxis &&
                              (!outerTiles.empty() || (ctx.axes.size() == 1 && ctx.lastAxisIsReduction));
   if (input.planVecAllocations && !outerTiles.empty()) collectUnitParallelLoops(ctx, outerTiles, input);
   for (auto [idx, axis] : llvm::enumerate(ctx.axes)) {
@@ -2873,7 +2873,7 @@ void applyF32LastDimDoubleAlign(const NpuBandContext &ctx, SmallVectorImpl<int64
         continue;
       }
       // A2 FP32 TTRANS needs a 64-byte destination stride to avoid scalar fallback.
-      if (ctx.useVecAllocationModel && useSingleAxisStaticLoop(ctx.func)) {
+      if (ctx.ptoArch == PtoArch::Vector && useSingleAxisStaticLoop(ctx.func)) {
         axisAlignUnits[innerAxis] = std::lcm(axisAlignUnits[innerAxis], doubleUnit);
         axisAlignUnits[anotherAxis] = std::lcm(axisAlignUnits[anotherAxis], doubleUnit);
         continue;
@@ -4469,7 +4469,7 @@ static bool shrinkVectorTile(const NpuBandContext &ctx, BandTilePlan &plan, Muta
 // does not exclude larger widths. Inspect smaller aligned candidates in
 // descending order after the core dispatch and outer tiles are known.
 bool fitBandToVecUbLimit(const NpuBandContext &ctx, BandTilePlan &plan) {
-  if (!ctx.useVecAllocationModel || ctx.hasDynamicAxis || plan.innerTiles.empty()) {
+  if (ctx.ptoArch != PtoArch::Vector || ctx.hasDynamicAxis || plan.innerTiles.empty()) {
     return true;
   }
   SmallVector<int64_t, kSmallVectorSizeSix> tiles(plan.innerTiles.size(), 1);

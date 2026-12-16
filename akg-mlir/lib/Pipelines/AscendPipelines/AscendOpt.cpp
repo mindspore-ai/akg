@@ -186,7 +186,7 @@ void createHIVMPipeline(OpPassManager &pm, const AscendOptPipelineOptions &optio
   pm.addPass(createConvertHIVMToStandardPass());
 }
 
-void createPyptoPipeline(OpPassManager &pm) {
+void createPyptoPipeline(OpPassManager &pm, const std::string &arch) {
   // The EmitPy backend consumes the vectorized (npuvector) IR directly
   // and stops after the pypto kernel IR conversion: the executable
   // Python is produced downstream by 'akg-translate --mlir-to-pypto',
@@ -208,7 +208,7 @@ void createPyptoPipeline(OpPassManager &pm) {
   // into the region before shape alignment treats them like the rest.
   pm.nest<func::FuncOp>().addPass(createPyptoSinkTilePass());
   pm.nest<func::FuncOp>().addPass(createPyptoAlignShapePass());
-  pm.nest<func::FuncOp>().addPass(createPyptoNormalizeTileRankPass());
+  pm.nest<func::FuncOp>().addPass(createPyptoNormalizeTileRankPass(arch));
   pm.nest<func::FuncOp>().addPass(createPyptoToEmitPyConversionPass());
   // Drop module-level constant buffers left dead by the conversion.
   pm.addPass(createSymbolDCEPass());
@@ -319,7 +319,7 @@ void createAscendOptPipelineImpl(OpPassManager &pm, const AscendOptPipelineOptio
     pm.addPass(npuvector::createEliminateNPUVectorRedundantOpsPass());
     pm.addPass(createCSEPass());
     if (options.enableEmitPypto) {
-      createPyptoPipeline(pm);
+      createPyptoPipeline(pm, options.arch);
       return;
     }
     if (akg::NpuInfo::getInstance(options.arch).isRegBasedArch()) {

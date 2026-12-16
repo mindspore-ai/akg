@@ -17,6 +17,8 @@
 
 namespace mlir {
 
+enum class PtoArch { Unknown, Vector, Register };
+
 //  peak estimation (implemented in MemoryAnalysis.cpp).
 struct PeakAnalysisInput {
   func::FuncOp func;
@@ -28,7 +30,7 @@ struct PeakAnalysisInput {
   scf::ForOp taskPipelineRoot;
   bool enablePto = false;
   bool singleAxisStaticLoop = false;
-  bool modelPtoTileXor = false;
+  PtoArch ptoArch = PtoArch::Unknown;
   bool planVecAllocations = false;
   int64_t vecUbLimitBytes = 0;
   bool enableMultibuffer = true;
