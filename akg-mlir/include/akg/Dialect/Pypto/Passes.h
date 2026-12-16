@@ -23,6 +23,10 @@
 #include "akg/Dialect/Pypto/Transforms/PyptoNormalizeTileRank.h"
 
 namespace mlir {
+namespace pypto {
+FailureOr<Value> getTileValidWidth(Value value, int64_t width);
+}  // namespace pypto
+
 std::unique_ptr<Pass> createPyptoAlignShapePass();
 std::unique_ptr<Pass> createPyptoSinkTilePass();
 

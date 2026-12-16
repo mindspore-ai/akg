@@ -53,6 +53,7 @@ using pypto::TileType;
 using akg::pto::allocationUnit;
 
 Value validExtentsSource(Operation *op) {
+  if (auto view = dyn_cast_or_null<pypto::ReshapeOp>(op)) return view.getSource();
   if (isa_and_nonnull<pypto::RowExpandAddOp, pypto::RowExpandSubOp, pypto::RowExpandMulOp, pypto::RowExpandDivOp,
                       pypto::ColExpandAddOp, pypto::ColExpandSubOp, pypto::ColExpandMulOp, pypto::ColExpandDivOp>(op))
     return op->getOperand(0);
@@ -63,6 +64,16 @@ Value validExtentsSource(Operation *op) {
     if (tile != op->operand_end()) return *tile;
   }
   return {};
+}
+
+FailureOr<Value> projectValidWidth(Value value, ValueRange valid, int64_t width, std::optional<unsigned> retained) {
+  if (valid.empty()) return Value{};
+  auto shape = cast<TileType>(value.getType()).getShape();
+  if (shape.size() != valid.size() || shape.size() > 2) return failure();
+  unsigned axis = retained.value_or(shape.front() == width ? 0 : 1);
+  if (axis >= shape.size() || shape[axis] != width) return failure();
+  if (!retained && shape.size() == 2 && shape[1 - axis] != 1) return failure();
+  return valid[axis];
 }
 
 // Without an explicit reshape mapping, valid extents belong to their defining
@@ -892,10 +903,6 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       Operation *def = value.getDefiningOp();
       if (auto reduction = dyn_cast_or_null<pypto::ReductionOp>(def))
         return llvm::is_contained(rowReductions, reduction);
-      if (auto reshape = dyn_cast_or_null<pypto::ReshapeOp>(def)) {
-        value = reshape.getSource();
-        continue;
-      }
       value = validExtentsSource(def);
     }
     return false;
@@ -1258,4 +1265,29 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
 };
 }  // namespace
 std::unique_ptr<Pass> createPyptoAlignShapePass() { return std::make_unique<PyptoAlignShapePass>(); }
+
+// Follow a promoted row through unit reshapes and at most one reduction.
+// A null value denotes full width. Unsupported mappings keep the scalar select.
+FailureOr<Value> pypto::getTileValidWidth(Value value, int64_t width) {
+  std::optional<unsigned> retained;
+  while (Operation *op = value.getDefiningOp()) {
+    if (isa<TileFullOp>(op)) return Value{};
+    if (auto reduce = dyn_cast<ReductionOp>(op)) {
+      if (retained) return failure();
+      retained = reduce.getAxis() == ReduceAxis::row ? 0 : 1;
+      value = reduce.getVector();
+      continue;
+    }
+    if (auto load = dyn_cast<LoadOp>(op)) return projectValidWidth(value, load.getValidExtents(), width, retained);
+    auto view = dyn_cast<ReshapeOp>(op);
+    if (view && !view.getValidExtents().empty())
+      return projectValidWidth(value, view.getValidExtents(), width, retained);
+    if (!view && (!isSameShapeOp(op) || (!isa<SelectOp>(op) && !isa<TileType>(op->getOperand(0).getType()))))
+      return failure();
+    value = validExtentsSource(op);
+    if (!value) return failure();
+  }
+  return Value{};
+}
+
 }  // namespace mlir

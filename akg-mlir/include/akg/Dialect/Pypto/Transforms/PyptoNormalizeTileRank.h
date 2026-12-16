@@ -18,12 +18,13 @@
 #define AKG_DIALECT_PYPTO_TRANSFORMS_PYPTO_NORMALIZE_TILE_RANK_H_
 
 #include <memory>
+#include <string>
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Pass/Pass.h"
 
 namespace mlir {
-std::unique_ptr<OperationPass<func::FuncOp>> createPyptoNormalizeTileRankPass();
+std::unique_ptr<OperationPass<func::FuncOp>> createPyptoNormalizeTileRankPass(const std::string &arch = "");
 }  // namespace mlir
 
 #endif  // AKG_DIALECT_PYPTO_TRANSFORMS_PYPTO_NORMALIZE_TILE_RANK_H_
