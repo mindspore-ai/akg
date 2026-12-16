@@ -29,4 +29,9 @@ def PyptoSinkTile : Pass<"pypto-sink-tile", "func::FuncOp"> {
   let constructor = "mlir::createPyptoSinkTilePass()";
 }
 
+def PyptoNormalizeTileRank : Pass<"pypto-normalize-tile-rank", "func::FuncOp"> {
+  let summary = "Promote one-dimensional compute tiles to two-dimensional tiles";
+  let constructor = "mlir::createPyptoNormalizeTileRankPass()";
+}
+
 #endif // AKG_DIALECT_PYPTO_PASSES
