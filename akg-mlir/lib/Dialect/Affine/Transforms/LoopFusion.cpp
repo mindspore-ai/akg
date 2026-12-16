@@ -52,6 +52,7 @@
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Value.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "akg/Utils/Constants.h"
 
 namespace mlir {
@@ -381,6 +382,59 @@ void AKGLoopFusion::restoreDimFromPrimes() {
   primeToDimMap.clear();
 }
 
+// Give scalar memory accesses a loop group before building the dependence graph.
+static void wrapScalarOps(ArrayRef<Operation *> ops) {
+  if (!llvm::any_of(ops, [](Operation *op) {
+        return isa<affine::AffineLoadOp, affine::AffineStoreOp>(op);
+      })) {
+    return;
+  }
+  OpBuilder builder(ops.front());
+  auto loop = builder.create<affine::AffineForOp>(ops.front()->getLoc(), 0, 1);
+  for (Operation *op : ops) {
+    op->moveBefore(loop.getBody()->getTerminator());
+  }
+
+  // Expose escaping scalars as store/load dependencies between loop groups.
+  for (Operation *op : ops) {
+    for (Value result : op->getResults()) {
+      Value slot;
+      for (OpOperand &use : llvm::make_early_inc_range(result.getUses())) {
+        Operation *user = use.getOwner();
+        if (loop->isAncestor(user)) {
+          continue;
+        }
+        if (!slot) {
+          builder.setInsertionPointToStart(loop->getBlock());
+          slot = builder.create<memref::AllocOp>(op->getLoc(), MemRefType::get({}, result.getType()));
+          builder.setInsertionPoint(loop.getBody()->getTerminator());
+          builder.create<affine::AffineStoreOp>(op->getLoc(), result, slot, ValueRange{});
+        }
+        builder.setInsertionPoint(user);
+        use.set(builder.create<affine::AffineLoadOp>(user->getLoc(), slot, ValueRange{}));
+      }
+    }
+  }
+}
+
+static void wrapInterLoopScalarOps(Block *block) {
+  SmallVector<affine::AffineForOp> loops(block->getOps<affine::AffineForOp>());
+  for (size_t i = 1; i < loops.size(); ++i) {
+    SmallVector<Operation *> ops;
+    for (Operation *op = loops[i - 1]->getNextNode(); op != loops[i]; op = op->getNextNode()) {
+      if ((isa<affine::AffineLoadOp, affine::AffineStoreOp>(op) ||
+           (op->getNumRegions() == 0 && isPure(op) && !op->hasTrait<OpTrait::ConstantLike>())) &&
+          llvm::all_of(op->getResultTypes(), [](Type type) { return type.isIntOrFloat(); })) {
+        ops.push_back(op);
+      } else {
+        wrapScalarOps(ops);
+        ops.clear();
+      }
+    }
+    wrapScalarOps(ops);
+  }
+}
+
 void AKGLoopFusion::runOnBlock(Block *block, OperatorTemplate &curOpTemplate) {
   // build dependence graph
   auto dependenceGraph = akg::MemRefDependenceGraphForFusion(block);
@@ -458,13 +512,15 @@ void AKGLoopFusion::runOnBlock(Block *block, OperatorTemplate &curOpTemplate) {
   }
 }
 
-/// Preprocessing step that performs loop interchange optimization for reduction operations.
-/// Identifies nested loops with reduction axes and interchanges them to improve cache performance.
+/// Prepare dynamic dimensions and scalar accesses before fusion analysis.
 void AKGLoopFusion::runPreProcess() {
   func::FuncOp funcOp = getOperation();
 
   // Replace dim values with large primes before fusion
   replaceDimWithPrimes(funcOp);
+  for (Block &block : funcOp.getBody()) {
+    wrapInterLoopScalarOps(&block);
+  }
 }
 
 void AKGLoopFusion::runOnOperation() {
