@@ -380,8 +380,13 @@ LogicalResult verifyAlignedLoad(pypto::LoadOp op) {
   return verifyAllocationAlignment(op, op.getResult().getType(), op.getPaddedShapes());
 }
 
+static bool compatibleRowCounts(int64_t tileRows, int64_t rowRows, bool singleValidRow) {
+  if (tileRows == rowRows || ShapedType::isDynamic(tileRows) || ShapedType::isDynamic(rowRows)) return true;
+  return singleValidRow && tileRows == 1 && rowRows > 1;
+}
+
 template <typename OpTy>
-static LogicalResult verifyAlignedRowExpand(OpTy op) {
+static LogicalResult verifyAlignedRowExpand(OpTy op, bool singleValidRow = false) {
   std::optional<SmallVector<int64_t>> tileShape = getShapeIfKnown(op.getTile().getType());
   std::optional<SmallVector<int64_t>> rowShape = getShapeIfKnown(op.getRowVec().getType());
   if (tileShape && tileShape->size() < 2) {
@@ -396,7 +401,7 @@ static LogicalResult verifyAlignedRowExpand(OpTy op) {
   if (tileShape && rowShape) {
     int64_t tileRows = (*tileShape)[tileShape->size() - 2];
     int64_t rowRows = (*rowShape)[rowShape->size() - 2];
-    if (!ShapedType::isDynamic(tileRows) && !ShapedType::isDynamic(rowRows) && tileRows != rowRows) {
+    if (!compatibleRowCounts(tileRows, rowRows, singleValidRow)) {
       return op.emitOpError("row counts must match: tile has ") << tileRows << " rows, row vector has " << rowRows;
     }
   }
@@ -443,7 +448,7 @@ static LogicalResult verifyAlignedColExpand(OpTy op) {
   return success();
 }
 
-LogicalResult verifyAlignedOperation(Operation *operation) {
+LogicalResult verifyAlignedOperation(Operation *operation, bool singleValidRow) {
   if (auto op = dyn_cast<pypto::TileFullOp>(operation)) return verifyAlignedTileFull(op);
   if (auto op = dyn_cast<pypto::CreateTileOp>(operation)) return verifyAlignedCreateTile(op);
   if (auto op = dyn_cast<pypto::ReshapeOp>(operation)) return verifyAlignedReshape(op);
@@ -457,7 +462,7 @@ LogicalResult verifyAlignedOperation(Operation *operation) {
     llvm::append_range(values, operation->getResults());
     return verifySameShape(operation, values);
   }
-  if (auto op = dyn_cast<pypto::RowExpandAddOp>(operation)) return verifyAlignedRowExpand(op);
+  if (auto op = dyn_cast<pypto::RowExpandAddOp>(operation)) return verifyAlignedRowExpand(op, singleValidRow);
   if (auto op = dyn_cast<pypto::RowExpandSubOp>(operation)) return verifyAlignedRowExpand(op);
   if (auto op = dyn_cast<pypto::RowExpandMulOp>(operation)) return verifyAlignedRowExpand(op);
   if (auto op = dyn_cast<pypto::RowExpandDivOp>(operation)) return verifyAlignedRowExpand(op);
@@ -478,6 +483,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
   DenseMap<Operation *, Shape> reshapeSources;
   llvm::SmallPtrSet<Operation *, 16> reassociatedBroadcasts;
   llvm::SmallPtrSet<Operation *, 16> scalarRowStoreViews;
+  llvm::SmallPtrSet<Operation *, 16> singleRowBroadcasts;
   SmallVector<unsigned> parents;
   SmallVector<int64_t> bounds;
   SmallVector<std::pair<unsigned, int64_t>> requiredAlignments;
@@ -736,6 +742,52 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     return success();
   }
 
+  // A one-element bound can still have an empty tail. Check every tile
+  // input that contributes to the coefficient, including select operands.
+  static bool hasStaticSingletonColumn(pypto::ReshapeOp view) {
+    if (!isSingletonColumnView(view)) return false;
+    SmallVector<Value> pending{view.getSource()};
+    llvm::SmallPtrSet<Operation *, 16> seen;
+    while (!pending.empty()) {
+      Value current = pending.pop_back_val();
+      auto type = dyn_cast<TileType>(current.getType());
+      if (!type || !llvm::all_of(type.getShape(), [](int64_t dim) { return dim == 1; })) {
+        return false;
+      }
+      Operation *def = current.getDefiningOp();
+      if (!def) return false;
+      if (!seen.insert(def).second || isa<pypto::TileFullOp>(def)) continue;
+      if (auto load = dyn_cast<pypto::LoadOp>(def)) {
+        if (!llvm::all_of(load.getValidExtents(), [](Value n) { return matchPattern(n, m_One()); })) {
+          return false;
+        }
+        continue;
+      }
+      if (auto reshape = dyn_cast<pypto::ReshapeOp>(def)) {
+        if (!reshape.getValidExtents().empty()) return false;
+        pending.push_back(reshape.getSource());
+        continue;
+      }
+      if (!isSameShapeOp(def)) return false;
+      for (Value operand : def->getOperands())
+        if (isa<TileType>(operand.getType())) pending.push_back(operand);
+    }
+    return true;
+  }
+
+  // TROWEXPANDADD matches valid rows. Only the coefficient column needs
+  // extra storage rows for a broadcast from one logical element.
+  bool canKeepSingleRow(pypto::RowExpandAddOp op) {
+    if (!op.getTile().getDefiningOp<pypto::TileFullOp>()) return false;
+    auto tile = cast<TileType>(op.getTile().getType());
+    auto column = cast<TileType>(op.getRowVec().getType());
+    if (!tile.hasStaticShape() || tile.getShape().front() != 1 || tile.getShape().back() <= 1 ||
+        column.getShape() != ArrayRef<int64_t>({1, 1}) || op.getResult().getType() != tile)
+      return false;
+    if (auto view = op.getRowVec().getDefiningOp<pypto::ReshapeOp>()) return hasStaticSingletonColumn(view);
+    return inheritsRowReductionValidExtents(op.getRowVec());
+  }
+
   LogicalResult collectConstraints(Operation *op) {
     if (auto reduction = dyn_cast<pypto::ReductionOp>(op)) return collectRowReductionConstraints(reduction);
     if (auto transpose = dyn_cast<pypto::TransposeOp>(op)) return collectTransposeConstraints(transpose);
@@ -746,7 +798,6 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       return success();
     }
     // These families require all tile operands/results to share one shape.
-    // Broadcast vectors instead constrain only their non-broadcast axis.
     if (isSameShapeOp(op)) {
       SmallVector<Value> values(op->getOperands());
       llvm::append_range(values, op->getResults());
@@ -754,12 +805,21 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     }
     if (auto view = dyn_cast<pypto::ReshapeOp>(op)) return mapReshapeShape(view);
     if (auto slice = dyn_cast<pypto::SliceOp>(op)) return collectSliceConstraints(slice);
+    return collectBroadcastConstraints(op);
+  }
+
+  // Broadcast vectors constrain only their non-broadcast axis.
+  LogicalResult collectBroadcastConstraints(Operation *op) {
     StringRef name = op->getName().getStringRef();
     if (!name.starts_with("pypto.row_expand_") && !name.starts_with("pypto.col_expand_")) return success();
     Value carrier = op->getOperand(0), vector = op->getOperand(1), result = op->getResult(0);
     if (failed(equalShapes(ValueRange{carrier, result}))) return failure();
     if (!axes.count(vector) || !axes.count(result)) return success();
     if (axes[vector].size() != 2 || axes[result].size() != 2) return failure();
+    if (auto add = dyn_cast<pypto::RowExpandAddOp>(op); add && canKeepSingleRow(add)) {
+      singleRowBroadcasts.insert(op);
+      return success();
+    }
     unsigned axis = name.starts_with("pypto.row_") ? 0 : 1;
     return join(axes[vector][axis], axes[result][axis]);
   }
@@ -1213,6 +1273,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     reshapeSources.clear();
     reassociatedBroadcasts.clear();
     scalarRowStoreViews.clear();
+    singleRowBroadcasts.clear();
     parents.clear();
     bounds.clear();
     requiredAlignments.clear();
@@ -1256,8 +1317,9 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     getOperation().walk([&](pypto::ReshapeOp view) { cropPaddedReshape(view); });
     getOperation().walk([](pypto::StoreOp store) { materializeValidExtents(store.getValue()); });
     if (getOperation()
-          .walk([](Operation *op) {
-            return failed(verifyAlignedOperation(op)) ? WalkResult::interrupt() : WalkResult::advance();
+          .walk([&](Operation *op) {
+            if (failed(verifyAlignedOperation(op, singleRowBroadcasts.contains(op)))) return WalkResult::interrupt();
+            return WalkResult::advance();
           })
           .wasInterrupted())
       signalPassFailure();
