@@ -1,6 +1,6 @@
-// RUN: akg-opt %s --legalize-npuvector-comparison-broadcast -convert-vector-to-pypto -convert-pypto-to-emitpy | FileCheck %s --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
-// RUN: akg-opt %s --legalize-npuvector-comparison-broadcast -convert-vector-to-pypto | FileCheck %s --check-prefix=PYPTO --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
-// RUN: akg-opt %s --legalize-npuvector-comparison-broadcast -convert-vector-to-pypto | akg-opt -convert-pypto-to-emitpy | FileCheck %s --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
+// RUN: akg-opt %s --legalize-npuvector-comparison-broadcast -convert-vector-to-pypto -pypto-sink-tile -convert-pypto-to-emitpy | FileCheck %s --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
+// RUN: akg-opt %s --legalize-npuvector-comparison-broadcast -convert-vector-to-pypto -pypto-sink-tile | FileCheck %s --check-prefix=PYPTO --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
+// RUN: akg-opt %s --legalize-npuvector-comparison-broadcast -convert-vector-to-pypto -pypto-sink-tile | akg-opt -convert-pypto-to-emitpy | FileCheck %s --implicit-check-not='!npuvector' --implicit-check-not='unrealized_conversion_cast'
 
 // FP8 conversion keeps the exact format through constants, tiles and output tensors.
 func.func @test_fp8_e4m3fn(%arg0 : !npuvector<1x32xf32>, %arg1 : memref<1x32xf8E4M3FN>, %arg2 : memref<1x32xf32>, %arg3 : memref<1x32xf8E4M3FN>) {

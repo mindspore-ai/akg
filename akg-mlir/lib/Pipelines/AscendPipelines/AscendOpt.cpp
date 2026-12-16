@@ -203,6 +203,10 @@ void createPyptoPipeline(OpPassManager &pm) {
   // in the pass dumps.
   pm.nest<func::FuncOp>().addPass(npuvector::createLegalizeComparisonBroadcastPass());
   pm.nest<func::FuncOp>().addPass(createVectorToPyptoConversionPass());
+  // Tile values defined before a `pypto.spmd` but used only inside it would
+  // be captured as InCore parameters, which must be TensorType: move them
+  // into the region before shape alignment treats them like the rest.
+  pm.nest<func::FuncOp>().addPass(createPyptoSinkTilePass());
   pm.nest<func::FuncOp>().addPass(createPyptoAlignShapePass());
   pm.nest<func::FuncOp>().addPass(createPyptoToEmitPyConversionPass());
   // Drop module-level constant buffers left dead by the conversion.

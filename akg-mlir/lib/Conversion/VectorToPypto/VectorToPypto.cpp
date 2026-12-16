@@ -1402,14 +1402,31 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
     auto tileType = [&](ArrayRef<int64_t> shape) {
       return pypto::TileType::get(rewriter.getContext(), shaped.getElementType(), shape);
     };
+    // An N-D all-singleton source (e.g. a [1, 1] scalar input) is read through
+    // its collapsed 1-D view: inside an InCore function `pypto.load` rejects a
+    // RowMajor tile read from an N-D GlobalTensor with a non-ND layout (the
+    // pto-isa tload static assert "Src and dst layout must be same"), while
+    // the 1-D form is accepted. The tile is reshaped back to the read's
+    // original shape so consumers are unaffected.
+    bool singletonSource = isa<BlockArgument>(op.getSource()) && sourceRank > 1 &&
+                           llvm::all_of(sourceType.getShape(), [](int64_t dim) { return dim == 1; });
+    Value source = mapped(rewriter, op.getSource());
+    SmallVector<Value> indices = mapped(rewriter, op.getIndices());
     SmallVector<int64_t> loadShape(sourceRank, 1);
-    for (auto [axis, sourceAxis] : llvm::enumerate(projection)) {
-      loadShape[sourceAxis] = shaped.getDimSize(axis);
+    if (singletonSource) {
+      source = viewZeroDimTransferBuffer(rewriter, loc, cast<BlockArgument>(op.getSource()), {1});
+      indices.assign(1, rewriter.create<arith::ConstantIndexOp>(loc, 0));
+      loadShape.assign(1, 1);
+    } else {
+      for (auto [axis, sourceAxis] : llvm::enumerate(projection)) {
+        loadShape[sourceAxis] = shaped.getDimSize(axis);
+      }
     }
-    Value load = rewriter.create<pypto::LoadOp>(loc, tileType(loadShape), mapped(rewriter, op.getSource()),
-                                               mapped(rewriter, op.getIndices()), ValueRange{}, ValueRange{});
-    if (sourceRank == tileRank || (sourceRank == 1 && tileRank == 0) ||
-        (sourceRank == 2 && tileRank == 1 && projection.front() == 1 && feedsRowReduction(op))) {
+    Value load = rewriter.create<pypto::LoadOp>(loc, tileType(loadShape), source, indices, ValueRange{},
+                                                ValueRange{});
+    if (!singletonSource &&
+        (sourceRank == tileRank || (sourceRank == 1 && tileRank == 0) ||
+         (sourceRank == 2 && tileRank == 1 && projection.front() == 1 && feedsRowReduction(op)))) {
       rewriter.replaceOp(op, load);
       return success();
     }
@@ -5273,118 +5290,6 @@ static void foldSliceViews(func::FuncOp funcOp) {
   }
 }
 
-/// The pypto DSL lowers `with pl.spmd(N):` into a standalone InCore
-/// function and rejects tile-typed captures (`InCore parameters must be
-/// TensorType`), so a `pypto.tile_full` defined outside the region but
-/// used only inside it must be created inside it. A `pypto.constant`
-/// crosses the boundary as a Var instead, which loses the compile-time
-/// constant property `pl.tile.select` scalar branches require — so it too
-/// must be created inside. Sinking is always dominance-safe: the op moves
-/// down past its position (operands defined before the region still
-/// dominate it) and lands before the earliest user. Users may live in
-/// sibling nested regions (e.g. two `pypto.range` loops in the spmd body),
-/// so they cannot be compared directly — instead each user is mapped to its
-/// top-level ancestor op inside the spmd entry block, and the earliest
-/// ancestor is located by a linear scan of that (tiny) block. This avoids
-/// `isBeforeInBlock`, whose `orderIndex` update path dereferences null
-/// prev/next nodes on single-op blocks holding freshly created ops.
-static void sinkConstantsIntoSpmd(func::FuncOp funcOp) {
-  for (pypto::SpmdOp spmd : llvm::to_vector(funcOp.getOps<pypto::SpmdOp>())) {
-    Block *parent = spmd->getBlock();
-    Block &entry = spmd.getBody().front();
-    // Only ops preceding the spmd can be used inside its region (anything
-    // after it has no dominance over the region body).
-    for (Operation &op : llvm::make_early_inc_range(*parent)) {
-      if (&op == spmd.getOperation()) {
-        break;
-      }
-      if (!isa<pypto::TileFullOp, pypto::ConstantOp>(op) || op.use_empty()) {
-        continue;
-      }
-      llvm::SmallPtrSet<Operation *, 8> ancestors;
-      bool allInside = true;
-      for (Operation *user : op.getUsers()) {
-        Operation *ancestor = entry.findAncestorOpInBlock(*user);
-        if (!ancestor) {
-          allInside = false;
-          break;
-        }
-        ancestors.insert(ancestor);
-      }
-      if (!allInside || ancestors.empty()) {
-        continue;
-      }
-      for (Operation &entryOp : entry) {
-        if (ancestors.count(&entryOp)) {
-          op.moveBefore(&entryOp);
-          break;
-        }
-      }
-    }
-  }
-}
-
-static void sinkSingletonRead(npuvector::TransferReadOp read, Block &entry) {
-  auto tile = dyn_cast<npuvector::NPUVectorType>(read.getVector().getType());
-  if (!tile || tile.getRank() != 0 || read.getMask() || read->use_empty() ||
-      read->getBlock() != &entry) {
-    return;
-  }
-  SmallVector<Operation *> chain{read};
-  while (chain.back()->hasOneUse()) {
-    Operation *next = *chain.back()->getUsers().begin();
-    // Literal broadcasts have already been folded into scalar operands.
-    bool scalarArithmetic = ScalarBroadcastFusionPattern::isFusableArithBinary(next) &&
-                            next->getOperand(0) == chain.back()->getResult(0) &&
-                            isa<FloatType, IntegerType>(next->getOperand(1).getType());
-    if (next->getBlock() != read->getBlock() || next->use_empty() ||
-        (!isa<npuvector::ExtFOp, npuvector::TruncIOp, npuvector::SIToFPOp>(next) && !scalarArithmetic)) {
-      break;
-    }
-    chain.push_back(next);
-  }
-  Operation *last = chain.back();
-  auto grid = (*last->getUsers().begin())->getParentOfType<scf::ForallOp>();
-  if (!grid || grid->getBlock() != read->getBlock() ||
-      !llvm::all_of(last->getUsers(), [&](Operation *consumer) { return grid->isProperAncestor(consumer); })) {
-    return;
-  }
-  Block &body = grid.getRegion().front();
-  auto insertionPoint = body.begin();
-  for (Operation *op : chain) {
-    op->moveBefore(&body, insertionPoint);
-  }
-}
-
-// Keep singleton loads inside the device region that consumes their tiles.
-static void sinkSingletonTransferReads(func::FuncOp funcOp) {
-  for (BlockArgument arg : funcOp.getArguments()) {
-    if (!isa<MemRefType>(arg.getType())) continue;
-    SmallVector<Value> views{arg};
-    SmallVector<npuvector::TransferReadOp> reads;
-    bool readOnly = true;
-    while (readOnly && !views.empty()) {
-      Value view = views.pop_back_val();
-      for (Operation *user : view.getUsers()) {
-        if (isa<memref::SubViewOp, memref::CollapseShapeOp>(user)) {
-          views.push_back(user->getResult(0));
-        } else if (auto read = dyn_cast<npuvector::TransferReadOp>(user)) {
-          auto type = cast<MemRefType>(view.getType());
-          if (type.hasStaticShape() && type.getNumElements() == 1) reads.push_back(read);
-        } else {
-          // An escaping or writable alias can invalidate the load after sinking.
-          readOnly = false;
-          break;
-        }
-      }
-    }
-    if (!readOnly) continue;
-    for (auto read : reads) {
-      sinkSingletonRead(read, funcOp.getBody().front());
-    }
-  }
-}
-
 /// Promotes 0-D (scalar) output parameters to [1]: the device runtime has
 /// no 0-D tensor form, so a scalar output must be handed out through a
 /// one-element buffer -- the same shape `storeScalarReturn` appends for
@@ -5456,7 +5361,6 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
     foldInsertSliceIntoReductions(funcOp);
     liftScalarCmpSelects(funcOp);
     foldLiteralBroadcasts(funcOp);
-    sinkSingletonTransferReads(funcOp);
 
     VectorToPyptoTypeConverter typeConverter(ctx);
     ConversionTarget target(*ctx);
@@ -5531,12 +5435,6 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
     // stride whenever the window is narrower than the source row, so slices
     // that only feed loads/stores address the base directly instead.
     foldSliceViews(funcOp);
-
-    // Sink tile constants that only feed an spmd body into that body: the
-    // DSL lowers `with pl.spmd(N):` into a standalone InCore function that
-    // cannot capture tile values; scalar constants would cross as runtime
-    // Vars, losing the compile-time constant property.
-    sinkConstantsIntoSpmd(funcOp);
   }
 };
 

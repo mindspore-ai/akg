@@ -24,4 +24,9 @@ def PyptoAlignShape : Pass<"pypto-align-shape", "func::FuncOp"> {
   let constructor = "mlir::createPyptoAlignShapePass()";
 }
 
+def PyptoSinkTile : Pass<"pypto-sink-tile", "func::FuncOp"> {
+  let summary = "Sink tile computations that only feed a spmd body into it";
+  let constructor = "mlir::createPyptoSinkTilePass()";
+}
+
 #endif // AKG_DIALECT_PYPTO_PASSES
