@@ -3372,6 +3372,13 @@ SmallVector<bool, kSmallVectorSizeSix> collectReductionAxisMask(const NpuBandCon
   return mask;
 }
 
+size_t vectorRankLimit(const NpuBandContext &ctx) {
+  if (ctx.enablePto && ctx.transposeInfos.empty() && llvm::none_of(ctx.axes, isTransposeAxis)) {
+    return std::min(ctx.axes.size(), kMaxPtoVectorRank);
+  }
+  return ctx.axes.size();
+}
+
 void markUnitAxesInsideMultiVecChain(const NpuBandContext &ctx, BandTilePlan &plan) {
   bool hasOuterVecAxis = false;
   for (size_t i = 0; i < plan.innerTiles.size(); ++i) {
@@ -3406,29 +3413,27 @@ void computeInnerTilesVecGreedy(const NpuBandContext &ctx, BandTilePlan &plan, A
   }
 
   SmallVector<int64_t, kSmallVectorSizeSix> axisTiles(n, 1);
-  bool stopped = false;
-  bool hasInnerVecAxis = false;
+  size_t remaining = vectorRankLimit(ctx);
   for (size_t idx : searchAxisOrder) {
-    if (stopped) {
+    if (remaining == 0) {
       break;
     }
     if (hasUnsupportedVectorAccess(ctx.axes[idx])) {
       continue;
     }
+    // Unit axes inside the chain also occupy a vector dimension.
+    --remaining;
     int64_t candidate = std::max<int64_t>(static_cast<int64_t>(plan.outerTiles[idx]), 1);
-    bool isPrimaryAxis = idx == primaryAxis;
-    if (!isPrimaryAxis) {
+    if (idx != primaryAxis) {
       int64_t fitTile = findMaxFittingTile(ctx, axisTiles, idx, candidate);
       if (fitTile == kInvalidTileSize) {
-        stopped = true;
-        continue;
+        break;
       }
       plan.innerTiles[idx] = saturateToTileValue(fitTile);
       axisTiles[idx] = fitTile;
       plan.multiVecAxisMask[idx] = (fitTile > 1) || reductionAxisMask[idx];
-      hasInnerVecAxis |= plan.multiVecAxisMask[idx];
       if (candidate > 1 && fitTile < candidate) {
-        stopped = true;
+        break;
       }
       continue;
     }
@@ -3436,26 +3441,15 @@ void computeInnerTilesVecGreedy(const NpuBandContext &ctx, BandTilePlan &plan, A
     axisTiles[idx] = candidate;
     if (fitsVectorUb(ctx, axisTiles)) {
       plan.innerTiles[idx] = saturateToTileValue(candidate);
-      plan.multiVecAxisMask[idx] = (candidate > 1) || reductionAxisMask[idx] || isPrimaryAxis;
-      hasInnerVecAxis |= plan.multiVecAxisMask[idx];
+      plan.multiVecAxisMask[idx] = true;
       continue;
     }
 
     axisTiles[idx] = 1;
     int64_t fitTile = std::max<int64_t>(findMaxFittingTile(ctx, axisTiles, idx, candidate), 1);
-    if (fitTile > 1) {
-      plan.innerTiles[idx] = saturateToTileValue(fitTile);
-      axisTiles[idx] = fitTile;
-      plan.multiVecAxisMask[idx] = true;
-      hasInnerVecAxis = true;
-    } else if (hasInnerVecAxis) {
-      plan.innerTiles[idx] = saturateToTileValue(candidate);
-      plan.multiVecAxisMask[idx] = false;
-    } else {
-      plan.innerTiles[idx] = 1;
-      plan.multiVecAxisMask[idx] = false;
-    }
-    stopped = true;
+    plan.innerTiles[idx] = saturateToTileValue(fitTile);
+    plan.multiVecAxisMask[idx] = fitTile > 1;
+    break;
   }
   // Keep the multi-vec axis chain contiguous: an inner axis with innerTile==1 sitting
   // between two vectorized axes must still carry the marker so the apply phase emits a
@@ -3704,7 +3698,8 @@ SmallVector<int64_t, kSmallVectorSizeThree> findDynamicVectorCaseMaxTiles(const 
   SmallVector<int64_t, kSmallVectorSizeSix> axisTiles(ctx.axes.size(), 1);
   SmallVector<int64_t, kSmallVectorSizeThree> maxTiles;
   int64_t firstDynamicAxis = -1;
-  for (int64_t i = static_cast<int64_t>(targetAxis); i >= 0; --i) {
+  const int64_t firstAxis = static_cast<int64_t>(targetAxis + 1 - std::min(targetAxis + 1, vectorRankLimit(ctx)));
+  for (int64_t i = static_cast<int64_t>(targetAxis); i >= firstAxis; --i) {
     size_t axisIdx = static_cast<size_t>(i);
     if (axisIdx != targetAxis && !canExtendDynamicVectorSearch(ctx, axisIdx)) {
       break;
@@ -3728,7 +3723,7 @@ SmallVector<int64_t, kSmallVectorSizeThree> findDynamicVectorCaseMaxTiles(const 
     return maxTiles;
   }
 
-  for (int64_t outer = firstDynamicAxis - 1; outer >= 0 && maxTiles.size() < kSmallVectorSizeThree; --outer) {
+  for (int64_t outer = firstDynamicAxis - 1; outer >= firstAxis && maxTiles.size() < kSmallVectorSizeThree; --outer) {
     size_t axisIdx = static_cast<size_t>(outer);
     if (!canExtendDynamicVectorSearch(ctx, axisIdx)) {
       break;
@@ -4143,21 +4138,13 @@ bool isSmallShapeBand(const NpuBandContext &ctx, const NpuModelGraphPtr &graph) 
                                                      : ctx.graphTemplate == GraphTemplate::PURE_ELEM;
 }
 
-void initLimitedCoreVectorMask(const NpuBandContext &ctx, BandTilePlan &plan, int64_t targetCores) {
-  plan.multiVecAxisMask.assign(ctx.axes.size(), true);
-  // Keep outer loops scalar so PTO broadcasts stay within a two-dimensional vector tile.
-  constexpr size_t kMaxBroadcastVectorRank = 2;
-  if (targetCores > 0 && ctx.enablePto && ctx.graphTemplate == GraphTemplate::BROADCAST_OP &&
-      ctx.axes.size() > kMaxBroadcastVectorRank) {
-    std::fill(plan.multiVecAxisMask.begin(), plan.multiVecAxisMask.end() - kMaxBroadcastVectorRank, false);
-  }
-}
-
 bool tryBuildLimitedCoreTile(const NpuBandContext &ctx, BandTilePlan &plan, int64_t targetCores) {
   initWholeBandPlan(ctx, plan);
   alignPlanTiles(ctx, plan);
+  plan.multiVecAxisMask.assign(ctx.axes.size(), false);
+  std::fill_n(plan.multiVecAxisMask.rbegin(), vectorRankLimit(ctx), true);
+  // Keep the whole-band fit check for limited-core eligibility, including scalar work.
   SmallVector<int64_t, kSmallVectorSizeSix> axisTiles(plan.innerTiles.begin(), plan.innerTiles.end());
-  initLimitedCoreVectorMask(ctx, plan, targetCores);
   for (size_t i = 0; i < ctx.extents.size(); ++i) {
     if (isReductionAxis(ctx.axes[i]) || ctx.extents[i] == 1) {
       continue;

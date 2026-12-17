@@ -253,7 +253,8 @@ static void initializeEmptyMultiVecMasks(ArrayRef<SmallVector<mlir::scf::ForOp, 
 static void captureMultiVecMasks(ArrayRef<SmallVector<mlir::scf::ForOp, kSmallVectorSizeSix>> bands,
                                  TilingMetadata &metadata);
 static SmallVector<TilingMetadata, kSmallVectorSizeThree> buildDynamicVectorCaseMetadata(
-  ArrayRef<SmallVector<mlir::scf::ForOp, kSmallVectorSizeSix>> bandsToUse, const TilingMetadata &baseMetadata);
+  ArrayRef<SmallVector<mlir::scf::ForOp, kSmallVectorSizeSix>> bandsToUse, const TilingMetadata &baseMetadata,
+  bool enablePto);
 struct DynamicTilePerDimParams {
   Location loc;
   OpBuilder &builder;
@@ -4027,7 +4028,7 @@ LogicalResult createTilingFunctions(func::FuncOp originalKernel, OpBuilder &buil
 
   SmallVector<TilingMetadata, kSmallVectorSizeThree> cases;
   if (!isStaticShape && metadataByKey) {
-    cases = buildDynamicVectorCaseMetadata(bandsToUse, key0Metadata);
+    cases = buildDynamicVectorCaseMetadata(bandsToUse, key0Metadata, enablePto);
   }
   if (!cases.empty() && cases.front().maxVectorTile > 0) {
     tilingFunc.erase();
@@ -4121,6 +4122,7 @@ struct DynamicVectorCaseContext {
   SmallVector<int64_t, kSmallVectorSizeSix> alignUnits;
   size_t bandSize = 0;
   size_t target = 0;
+  size_t maxVectorRank = 0;
   int64_t maxTile = 0;
   SmallVector<int64_t, kSmallVectorSizeThree> maxTiles;
 };
@@ -4159,7 +4161,7 @@ static bool initializeDynamicVectorCaseContext(ArrayRef<SmallVector<mlir::scf::F
 static bool canExtendDynamicVectorCase(const DynamicVectorCaseContext &ctx, size_t axis) {
   // Representative bands may cross supported non-perfect or leaf-branch edges.
   // Match static multi-vector expansion instead of requiring a strict perfect edge.
-  return ctx.alignUnits[axis] > 0 && isZeroBasedUnitStepLoop(ctx.band[axis]) &&
+  return ctx.target - axis < ctx.maxVectorRank && ctx.alignUnits[axis] > 0 && isZeroBasedUnitStepLoop(ctx.band[axis]) &&
          !ctx.band[axis]->hasAttr(kNotInnerDimensionBroadcastLoopAttr) &&
          !ctx.band[axis]->hasAttr(kReductionLoopAttr) && axis + 1 < ctx.bandSize;
 }
@@ -4244,13 +4246,15 @@ static void appendOuterDynamicVectorCases(const DynamicVectorCaseContext &ctx, i
 }
 
 static SmallVector<TilingMetadata, kSmallVectorSizeThree> buildDynamicVectorCaseMetadata(
-  ArrayRef<SmallVector<mlir::scf::ForOp, kSmallVectorSizeSix>> bandsToUse, const TilingMetadata &baseMetadata) {
+  ArrayRef<SmallVector<mlir::scf::ForOp, kSmallVectorSizeSix>> bandsToUse, const TilingMetadata &baseMetadata,
+  bool enablePto) {
   SmallVector<TilingMetadata, kSmallVectorSizeThree> cases;
   DynamicVectorCaseContext ctx;
   if (!initializeDynamicVectorCaseContext(bandsToUse, baseMetadata, ctx)) {
     cases.push_back(baseMetadata);
     return cases;
   }
+  ctx.maxVectorRank = enablePto ? kMaxPtoVectorRank : ctx.bandSize;
   int64_t nextAxis = 0;
   bool reachedDynamic = false;
   cases.push_back(buildDynamicVectorKey0(ctx, baseMetadata, nextAxis, reachedDynamic));
