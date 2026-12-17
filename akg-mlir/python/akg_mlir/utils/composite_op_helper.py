@@ -652,8 +652,10 @@ def _gen_input_data(desc, infos, input_for_mod, commands):
     for input_desc in desc["input_desc"] if desc.get("input_desc") is not None else []:
         tensor_name = input_desc[0]["tensor_name"]
         infos["input_order"][tensor_name] = idx
-        if not input_desc[0]["shape"] and "int" in input_desc[0].get("data_type", ""):
-            commands.append(f"{tensor_name} = int(np.array(input_dict.get('{tensor_name}')).item())")
+        # A 0-d input is stored as a [1] array; keep it a true 0-d array in the
+        # golden code (rank 0, like the torch tensor it stands for) for every dtype.
+        if not input_desc[0]["shape"]:
+            commands.append(f"{tensor_name} = np.array(input_dict.get('{tensor_name}')).reshape(())")
         else:
             commands.append(f"{tensor_name} = np.array(input_dict.get('{tensor_name}'))")
 
@@ -877,9 +879,9 @@ def gen_json_data(op_desc, with_compute=True, input_for_mod=None):
     printer.out("from akg.utils.torch_mlir_utils import torch_normalize_dtype", True)
     if infos.get('bfloat16', False):
         printer.out("try:", True)
-        printer.out("    from bfloat16 import bfloat16", True)
+        printer.out("    from ml_dtypes import bfloat16", True)
         printer.out("except ImportError as err:", True)
-        printer.out("    raise ImportError(\"bfloat16 is not installed, install it first.\") from err", True)
+        printer.out("    raise ImportError(\"ml_dtypes is not installed, install it first.\") from err", True)
     printer.out("def get_expect(input_dict, expect):", True)
     for command in commands:
         single_commands = command.split("\n")
