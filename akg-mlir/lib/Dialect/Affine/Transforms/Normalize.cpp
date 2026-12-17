@@ -519,6 +519,25 @@ struct NormalizeTanhOp : public OpRewritePattern<math::TanhOp> {
   }
 };
 
+// No backend has a log1p instruction: log1p(x) = log(1 + x).
+struct NormalizeLog1pOp : public OpRewritePattern<math::Log1pOp> {
+  using OpRewritePattern<math::Log1pOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(math::Log1pOp op, PatternRewriter &rewriter) const override {
+    Value input = op.getOperand();
+    auto fTy = dyn_cast<FloatType>(getElementTypeOrSelf(input.getType()));
+    if (!fTy) {
+      return failure();
+    }
+
+    Location loc = op.getLoc();
+    Value one = buildFloatConst(rewriter, loc, fTy, 1.0);
+    Value sum = rewriter.create<arith::AddFOp>(loc, input, one);
+    rewriter.replaceOpWithNewOp<math::LogOp>(op, sum);
+    return success();
+  }
+};
+
 struct NormalizePowfOp : public OpRewritePattern<math::PowFOp> {
   using OpRewritePattern<math::PowFOp>::OpRewritePattern;
 
@@ -793,6 +812,7 @@ void populateNormalizeMathPatterns(RewritePatternSet &patterns, bool expandRsqrt
   patterns.add<NormalizeSinOp>(patterns.getContext());
   patterns.add<NormalizeCosOp>(patterns.getContext());
   patterns.add<NormalizeTanhOp>(patterns.getContext());
+  patterns.add<NormalizeLog1pOp>(patterns.getContext());
   // The 1/sqrt expansion feeds the HIVM path, which has no rsqrt. The
   // pypto backend keeps math.rsqrt: it maps to a first-class pypto.rsqrt
   // (runtime tile.rsqrt), and the expanded div would instead pair a
