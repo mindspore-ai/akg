@@ -924,11 +924,6 @@ constexpr int64_t kHeavyHivmWorkspaceBuffers = 3;
 constexpr int64_t kTransposeOrBroadcastFootprintBuffers = 4;
 constexpr int64_t kSuffixPreservePointRows = 2;
 
-struct TransposeCoLiveReserve {
-  SmallVector<size_t, kSmallVectorSizeSix> axisOrder;
-  SmallVector<int32_t, kSmallVectorSizeSix> alignDims;
-  int64_t elementBits{kDefaultTypeBits};
-};
 
 struct VectorLiveReserve {
   SmallVector<size_t, kSmallVectorSizeSix> axisOrder;
@@ -938,12 +933,9 @@ struct VectorLiveReserve {
 
 struct VectorPeakReserveSet {
   SmallVector<VectorLiveReserve, kSmallVectorSizeEight> liveBuffers;
-  int64_t fixedBytes{0};
 };
 
 using VectorPeakReserveSets = SmallVector<VectorPeakReserveSet, kSmallVectorSizeZero>;
-using TransposeCoLiveReserveSets =
-  SmallVector<SmallVector<TransposeCoLiveReserve, kSmallVectorSizeFour>, kSmallVectorSizeZero>;
 
 struct TransposeVectorInfo {
   SmallVector<size_t, kSmallVectorSizeSix> sourceAxisOrder;
@@ -955,6 +947,7 @@ struct TransposeVectorInfo {
 using TransposeVectorInfos = SmallVector<TransposeVectorInfo, kSmallVectorSizeZero>;
 
 struct NpuBandContext {
+  mutable PeakAnalysisCache peakCache;
   bool enablePto{false};
   PtoArch ptoArch{PtoArch::Unknown};
   int64_t vecUbLimitBytes{0};
@@ -972,10 +965,8 @@ struct NpuBandContext {
   int64_t transposeElementBits{kDefaultTypeBits};
   bool transposeElementIsF32{true};
   SmallVector<int64_t, kSmallVectorSizeSix> axesAlignUnits;
-  SmallVector<size_t, kSmallVectorSizeSix> transposeSourceAxisOrder;
   SmallVector<size_t, kSmallVectorSizeSix> transposeTargetAxisOrder;
   TransposeVectorInfos transposeInfos;
-  TransposeCoLiveReserveSets transposeCoLiveReserveSets;
   VectorPeakReserveSets vectorPeakReserveSets;
   int64_t fixedReserveBytes{0};
   int64_t targetBlocks{kNpuTargetBlocks};
@@ -1191,13 +1182,13 @@ struct BandNodeFacts {
 struct VectorUbFootprint {
   int64_t peakBitsPerElem{kDefaultTypeBits}, vectorElementBits{kDefaultTypeBits};
   int64_t fixedReserveBytes{0};
-  TransposeCoLiveReserveSets transposeCoLiveReserveSets;
   VectorPeakReserveSets vectorPeakReserveSets;
 };
 struct VectorUbLiveState {
   llvm::DenseMap<Value, int64_t> remainingUses;
   llvm::DenseMap<Value, bool> multiBufferedValues;
   llvm::DenseMap<Value, int64_t> liveBits;
+  bool checkAlignment = false;
   llvm::DenseMap<Value, SmallVector<size_t, kSmallVectorSizeSix>> liveAxisOrders;
   llvm::DenseMap<Value, SmallVector<int32_t, kSmallVectorSizeSix>> liveAlignDims;
   int64_t liveBitsSum{0};
@@ -1684,18 +1675,6 @@ int64_t getOpDataBitsPerElem(Operation *op, const llvm::DenseMap<Value, int64_t>
   }
   return dataBits;
 }
-int64_t getHivmWorkspaceBitsPerElem(VectorOpKind kind, int64_t dataBits) {
-  if (dataBits <= 0) {
-    return 0;
-  }
-  if (kind == VectorOpKind::Heavy) {
-    return kHeavyHivmWorkspaceBuffers * dataBits;
-  }
-  if (kind == VectorOpKind::Compare) {
-    return kCompareHivmWorkspaceBuffers * dataBits;
-  }
-  return kind == VectorOpKind::None ? 0 : kGenericHivmWorkspaceBuffers * dataBits;
-}
 int64_t getHivmWorkspaceBufferCount(VectorOpKind kind) {
   if (kind == VectorOpKind::Heavy) {
     return kHeavyHivmWorkspaceBuffers;
@@ -1753,8 +1732,11 @@ void recordVectorUbPeakState(VectorUbFootprint &footprint, const NpuBandContext 
     std::max(footprint.peakBitsPerElem, state.liveBitsSum + state.liveMultiBufferExtraBitsSum + scalarVbrcBits +
                                           resultBits * resultBufferCopies + workspaceBits);
 
+  const auto fixedBytes = getSelectTempBytes(kind, hasVectorInput, resultBits);
+  footprint.fixedReserveBytes = std::max(footprint.fixedReserveBytes, fixedBytes);
+  if (!state.checkAlignment) return;
+
   VectorPeakReserveSet set;
-  set.fixedBytes = getSelectTempBytes(kind, hasVectorInput, resultBits);
   Operation *op = node ? node->op() : nullptr;
   SmallVector<int32_t, kSmallVectorSizeSix> nodeAlignDims = getBishengStrideAlignDims(ctx, node, op, nodeAxisOrder);
   for (const auto &entry : state.liveBits) {
@@ -1764,45 +1746,35 @@ void recordVectorUbPeakState(VectorUbFootprint &footprint, const NpuBandContext 
     }
     SmallVector<int32_t, kSmallVectorSizeSix> alignDims = state.liveAlignDims.lookup(entry.first);
     appendVectorReserve(set, axisIt->second, alignDims, entry.second);
-    if (state.multiBufferedValues.lookup(entry.first)) {
-      appendVectorReserve(set, axisIt->second, alignDims, entry.second);
-    }
   }
   appendVectorReserve(set, nodeAxisOrder, nodeAlignDims, scalarVbrcBits);
-  for (int64_t i = 0; i < resultBufferCopies; ++i) {
-    appendVectorReserve(set, nodeAxisOrder, nodeAlignDims, resultBits);
-  }
-  for (int64_t i = 0, e = getHivmWorkspaceBufferCount(kind); i < e; ++i) {
+  appendVectorReserve(set, nodeAxisOrder, nodeAlignDims, resultBits);
+  if (getHivmWorkspaceBufferCount(kind) > 0) {
     appendVectorReserve(set, nodeAxisOrder, nodeAlignDims, opDataBits);
   }
-  if (!set.liveBuffers.empty() || set.fixedBytes > 0) {
-    footprint.fixedReserveBytes = std::max(footprint.fixedReserveBytes, set.fixedBytes);
-    footprint.vectorPeakReserveSets.push_back(std::move(set));
-  }
+  if (!set.liveBuffers.empty()) footprint.vectorPeakReserveSets.push_back(std::move(set));
+}
 
-  if (node->opType != "Load") {
-    return;
-  }
-  SmallVector<size_t, kSmallVectorSizeSix> currentOrder = getNodeAxisOrder(node, ctx.axes);
-  bool isKnownTransposeLoad = llvm::any_of(ctx.transposeInfos, [&currentOrder](const TransposeVectorInfo &info) {
-    return currentOrder == info.sourceAxisOrder;
-  });
-  if (!isKnownTransposeLoad && (ctx.transposeSourceAxisOrder.empty() || currentOrder != ctx.transposeSourceAxisOrder)) {
-    return;
-  }
-  SmallVector<TransposeCoLiveReserve, kSmallVectorSizeFour> liveSet;
-  for (const auto &entry : state.liveBits) {
-    if (entry.second < kBitsPerByte) {
-      continue;
+static void releaseDeadVectorValues(VectorUbLiveState &state, Operation *op) {
+  auto release = [&](Value value) {
+    auto liveIt = state.liveBits.find(value);
+    if (liveIt == state.liveBits.end()) return;
+    state.liveBitsSum -= liveIt->second;
+    state.liveMultiBufferExtraBitsSum -= static_cast<int64_t>(state.multiBufferedValues.count(value)) * liveIt->second;
+    state.liveBits.erase(liveIt);
+    if (state.checkAlignment) {
+      state.liveAxisOrders.erase(value);
+      state.liveAlignDims.erase(value);
     }
-    auto axisIt = state.liveAxisOrders.find(entry.first);
-    if (axisIt == state.liveAxisOrders.end() || axisIt->second.empty()) {
-      continue;
-    }
-    liveSet.push_back(TransposeCoLiveReserve{axisIt->second, state.liveAlignDims.lookup(entry.first), entry.second});
+  };
+  for (Value operand : op->getOperands()) {
+    auto useIt = state.remainingUses.find(operand);
+    if (useIt == state.remainingUses.end() || --useIt->second != 0) continue;
+    state.remainingUses.erase(useIt);
+    release(operand);
   }
-  if (!liveSet.empty()) {
-    footprint.transposeCoLiveReserveSets.push_back(std::move(liveSet));
+  for (Value result : op->getResults()) {
+    if (state.remainingUses.lookup(result) == 0) release(result);
   }
 }
 
@@ -1826,55 +1798,21 @@ void updateVectorUbLiveState(VectorUbFootprint &footprint, const NpuBandContext 
         state.multiBufferedValues[result] = true;
       }
       state.liveBits[result] = bits;
-      state.liveAxisOrders[result] =
-        SmallVector<size_t, kSmallVectorSizeSix>(nodeAxisOrder.begin(), nodeAxisOrder.end());
-      state.liveAlignDims[result] = getBishengStrideAlignDims(ctx, node, op, nodeAxisOrder);
+      if (state.checkAlignment) {
+        state.liveAxisOrders[result] =
+          SmallVector<size_t, kSmallVectorSizeSix>(nodeAxisOrder.begin(), nodeAxisOrder.end());
+        state.liveAlignDims[result] = getBishengStrideAlignDims(ctx, node, op, nodeAxisOrder);
+      }
       state.liveBitsSum += bits;
       state.liveMultiBufferExtraBitsSum += static_cast<int64_t>(state.multiBufferedValues.lookup(result)) * bits;
       footprint.peakBitsPerElem =
         std::max(footprint.peakBitsPerElem, state.liveBitsSum + state.liveMultiBufferExtraBitsSum);
     }
   }
-
-  SmallVector<Value, kSmallVectorSizeEight> valuesToErase;
-  for (Value operand : op->getOperands()) {
-    auto useIt = state.remainingUses.find(operand);
-    if (useIt == state.remainingUses.end()) {
-      continue;
-    }
-    if (--useIt->second != 0) {
-      continue;
-    }
-    state.remainingUses.erase(useIt);
-    valuesToErase.push_back(operand);
-  }
-  for (Value result : op->getResults()) {
-    if (state.remainingUses.lookup(result) == 0) {
-      valuesToErase.push_back(result);
-    }
-  }
-  for (Value value : valuesToErase) {
-    auto liveIt = state.liveBits.find(value);
-    if (liveIt == state.liveBits.end()) {
-      continue;
-    }
-    state.liveBitsSum -= liveIt->second;
-    state.liveMultiBufferExtraBitsSum -= static_cast<int64_t>(state.multiBufferedValues.count(value)) * liveIt->second;
-    state.liveBits.erase(liveIt);
-    state.liveAxisOrders.erase(value);
-    state.liveAlignDims.erase(value);
-  }
+  releaseDeadVectorValues(state, op);
 }
 
-VectorUbFootprint computeVectorUbFootprint(ArrayRef<NodePtr> bandNodes, const NpuBandContext &ctx) {
-  VectorUbFootprint footprint;
-  footprint.vectorElementBits = std::max<int64_t>(ctx.smallestTypeBits, 1);
-  if (bandNodes.empty()) {
-    return footprint;
-  }
-
-  footprint.vectorPeakReserveSets.reserve(bandNodes.size());
-  VectorUbLiveState state;
+static void initVectorUbLiveState(ArrayRef<NodePtr> bandNodes, VectorUbLiveState &state, VectorUbFootprint &footprint) {
   for (const auto &node : bandNodes) {
     Operation *op = node->op();
     for (Value result : op->getResults()) {
@@ -1891,6 +1829,20 @@ VectorUbFootprint computeVectorUbFootprint(ArrayRef<NodePtr> bandNodes, const Np
       state.multiBufferedValues[op->getOperand(0)] = true;
     }
   }
+}
+
+VectorUbFootprint computeVectorUbFootprint(ArrayRef<NodePtr> bandNodes, const NpuBandContext &ctx) {
+  VectorUbFootprint footprint;
+  footprint.vectorElementBits = std::max<int64_t>(ctx.smallestTypeBits, 1);
+  if (bandNodes.empty()) {
+    return footprint;
+  }
+
+  VectorUbLiveState state;
+  const bool transpose = ctx.graphTemplate == GraphTemplate::TRANSPOSE_OP || llvm::any_of(ctx.axes, isTransposeAxis);
+  state.checkAlignment = transpose || !ctx.transposeInfos.empty();
+  if (state.checkAlignment) footprint.vectorPeakReserveSets.reserve(bandNodes.size());
+  initVectorUbLiveState(bandNodes, state, footprint);
 
   for (const auto &node : bandNodes) {
     Operation *op = node->op();
@@ -1899,8 +1851,9 @@ VectorUbFootprint computeVectorUbFootprint(ArrayRef<NodePtr> bandNodes, const Np
     int64_t resultBits = getNodeResultUbBitsPerElem(node, op, kind, hasVectorInput);
     int64_t scalarVbrcBits = getScalarVbrcBitsPerElem(op, kind, state.liveBits);
     int64_t opDataBits = getOpDataBitsPerElem(op, state.liveBits, resultBits, scalarVbrcBits);
-    int64_t workspaceBits = getHivmWorkspaceBitsPerElem(kind, opDataBits);
-    SmallVector<size_t, kSmallVectorSizeSix> nodeAxisOrder = getNodeAxisOrder(node, ctx.axes);
+    int64_t workspaceBits = opDataBits > 0 ? getHivmWorkspaceBufferCount(kind) * opDataBits : 0;
+    SmallVector<size_t, kSmallVectorSizeSix> nodeAxisOrder;
+    if (state.checkAlignment) nodeAxisOrder = getNodeAxisOrder(node, ctx.axes);
     bool inheritsMultiBuffer = resultBits >= kBitsPerByte && inheritsMultiBufferFromOperand(op, kind, state);
     int64_t resultBufferCopies =
       (inheritsMultiBuffer ||
@@ -1912,11 +1865,7 @@ VectorUbFootprint computeVectorUbFootprint(ArrayRef<NodePtr> bandNodes, const Np
     updateVectorUbLiveState(footprint, ctx, state, node, op, nodeAxisOrder, resultBits, kind, hasVectorInput,
                             inheritsMultiBuffer);
   }
-  if (ctx.graphTemplate == GraphTemplate::TRANSPOSE_OP ||
-      llvm::any_of(ctx.axes, [](const AxisPtr &axis) { return isTransposeAxis(axis); })) {
-    footprint.peakBitsPerElem =
-      std::max(footprint.peakBitsPerElem, kTransposeOrBroadcastFootprintBuffers * footprint.vectorElementBits);
-  } else if (ctx.graphTemplate == GraphTemplate::BROADCAST_OP || hasBroadcastVectorAxis(ctx)) {
+  if (transpose || ctx.graphTemplate == GraphTemplate::BROADCAST_OP || hasBroadcastVectorAxis(ctx)) {
     footprint.peakBitsPerElem =
       std::max(footprint.peakBitsPerElem, kTransposeOrBroadcastFootprintBuffers * footprint.vectorElementBits);
   }
@@ -2061,7 +2010,6 @@ NpuBandContext buildNpuBandContext(const NpuModelGraphPtr &npuGraph, size_t band
   if (!nodeInfo.transposeInfos.empty()) {
     ctx.transposeInfos = nodeInfo.transposeInfos;
     const TransposeVectorInfo &primary = ctx.transposeInfos.front();
-    ctx.transposeSourceAxisOrder = primary.sourceAxisOrder;
     ctx.transposeTargetAxisOrder = primary.targetAxisOrder;
     ctx.transposeElementBits = std::max<int64_t>(primary.elementBits, 1);
     ctx.transposeElementIsF32 = primary.isF32;
@@ -2078,7 +2026,6 @@ NpuBandContext buildNpuBandContext(const NpuModelGraphPtr &npuGraph, size_t band
   applyF32LastDimDoubleAlign(ctx, ctx.axesAlignUnits);
   ctx.vectorElementBits = std::max<int64_t>(footprint.vectorElementBits, ctx.smallestTypeBits);
   ctx.vectorUbBitsPerElem = std::max<int64_t>(footprint.peakBitsPerElem, ctx.vectorElementBits);
-  ctx.transposeCoLiveReserveSets = footprint.transposeCoLiveReserveSets;
   ctx.vectorPeakReserveSets = std::move(footprint.vectorPeakReserveSets);
   ctx.fixedReserveBytes = footprint.fixedReserveBytes;
   int64_t rawUbBits = multiplyAndCap(ctx.rawUbElems, ctx.smallestTypeBits);
@@ -2168,19 +2115,25 @@ static SmallVector<int64_t, kSmallVectorSizeSixteen> collectAlignAwareTileCandid
   extent = std::max<int64_t>(extent, 1);
   alignUnit = std::max<int64_t>(alignUnit, 1);
   if (alignUnit == 1) {
-    candidates.push_back(1);
-    for (int64_t tile = 1; tile <= extent; ++tile) {
-      if (extent % tile == 0) {
-        candidates.push_back(tile);
-      }
+    // Visit divisor pairs, retaining the ascending tie-break of the original scan.
+    for (int64_t d = 1; d <= extent / d; ++d) {
+      if (extent % d) continue;
+      candidates.push_back(d);
+      if (extent / d != d) candidates.push_back(extent / d);
     }
+    llvm::sort(candidates);
   } else {
-    for (int64_t tile = alignUnit; tile <= extent; tile += alignUnit) {
+    // The score depends only on ceil(extent / tile). Keep the first aligned
+    // tile of each run of equal quotients, including when the extent is prime.
+    for (int64_t tile = alignUnit; tile <= extent;) {
       candidates.push_back(tile);
+      int64_t quotient = (extent - 1) / tile;
+      if (!quotient) break;
+      int64_t end = (extent - 1) / quotient;
+      if (end / alignUnit == extent / alignUnit) break;
+      tile = (end / alignUnit + 1) * alignUnit;
     }
   }
-  llvm::sort(candidates);
-  candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
   return candidates;
 }
 
@@ -2368,8 +2321,8 @@ PeakAnalysisResult computeVectorPeakReserve(const NpuBandContext &ctx, ArrayRef<
   input.singleAxisStaticLoop = useSingleAxisStaticLoop(ctx.func);
   input.ptoArch = ctx.ptoArch;
   input.vecUbLimitBytes = ctx.vecUbLimitBytes;
-  input.planVecAllocations = ctx.ptoArch == PtoArch::Vector && !ctx.hasDynamicAxis &&
-                             (!outerTiles.empty() || (ctx.axes.size() == 1 && ctx.lastAxisIsReduction));
+  const bool reuse = ctx.ptoArch == PtoArch::Vector && !ctx.hasDynamicAxis;
+  input.planVecAllocations = reuse && (!outerTiles.empty() || (ctx.axes.size() == 1 && ctx.lastAxisIsReduction));
   if (input.planVecAllocations && !outerTiles.empty()) collectUnitParallelLoops(ctx, outerTiles, input);
   for (auto [idx, axis] : llvm::enumerate(ctx.axes)) {
     int64_t tile = (idx < axisTiles.size()) ? axisTiles[idx] : 1;
@@ -2389,11 +2342,10 @@ PeakAnalysisResult computeVectorPeakReserve(const NpuBandContext &ctx, ArrayRef<
     if (input.planVecAllocations && idx < outerTiles.size()) {
       input.outerTileSizePerLoop[forOp] = outerTiles[idx];
     }
-    input.isReduceXorAllVectorizeLoop[forOp] = false;
     input.isWholeTiledLoop[forOp] = (tile >= extent);
   }
   PeakAnalysisResult result;
-  estimatePeakForTiling(input, result);
+  estimatePeakForTiling(input, result, reuse ? &ctx.peakCache : nullptr);
   return result;
 }
 
@@ -2582,7 +2534,6 @@ void fillPrefixSuffixTiles(const NpuBandContext &ctx, ArrayRef<unsigned> prefixO
   int64_t maxPointRows = std::min<int64_t>(requestedPointRows, prefixOuter.front());
   for (int64_t pointRows = std::max<int64_t>(maxPointRows, 1); pointRows >= 1; --pointRows) {
     axisTiles.front() = pointRows;
-    axisTiles[innermost] = innerUpper;
     int64_t innerTile = std::max<int64_t>(findMaxFittingTile(ctx, axisTiles, innermost, innerUpper), 1);
     if (fitsVectorUb(ctx, axisTiles)) {
       plan.innerTiles.front() = saturateToTileValue(pointRows);
@@ -2654,25 +2605,13 @@ SmallVector<TransposeVectorInfo, kSmallVectorSizeSix> collectActiveTransposeInfo
   return activeInfos;
 }
 
-bool satisfiesVectorReserveAlignConstraints(const NpuBandContext &ctx, ArrayRef<int64_t> axisTiles,
-                                            bool includeTransposeCoLive) {
+bool satisfiesVectorReserveAlignConstraints(const NpuBandContext &ctx, ArrayRef<int64_t> axisTiles) {
   if (std::any_of(ctx.vectorPeakReserveSets.begin(), ctx.vectorPeakReserveSets.end(),
                   [&ctx, &axisTiles](const VectorPeakReserveSet &set) {
                     return std::any_of(set.liveBuffers.begin(), set.liveBuffers.end(),
                                        [&ctx, &axisTiles](const VectorLiveReserve &reserve) {
                                          return !satisfiesStrideAlignWithoutExpansion(ctx, reserve, axisTiles);
                                        });
-                  })) {
-    return false;
-  }
-  if (includeTransposeCoLive &&
-      std::any_of(ctx.transposeCoLiveReserveSets.begin(), ctx.transposeCoLiveReserveSets.end(),
-                  [&ctx, &axisTiles](const SmallVector<TransposeCoLiveReserve, kSmallVectorSizeFour> &liveSet) {
-                    return std::any_of(
-                      liveSet.begin(), liveSet.end(), [&ctx, &axisTiles](const TransposeCoLiveReserve &reserve) {
-                        VectorLiveReserve vectorReserve{reserve.axisOrder, reserve.alignDims, reserve.elementBits};
-                        return !satisfiesStrideAlignWithoutExpansion(ctx, vectorReserve, axisTiles);
-                      });
                   })) {
     return false;
   }
@@ -2701,7 +2640,7 @@ bool satisfiesTransposeAlignConstraints(const NpuBandContext &ctx, ArrayRef<int6
   if (activeTransposeInfos.empty()) {
     return true;
   }
-  if (!satisfiesVectorReserveAlignConstraints(ctx, axisTiles, true /* includeTransposeCoLive */)) {
+  if (!satisfiesVectorReserveAlignConstraints(ctx, axisTiles)) {
     return false;
   }
   return llvm::all_of(activeTransposeInfos, [&axisTiles](const TransposeVectorInfo &info) {
@@ -3430,7 +3369,6 @@ void computeInnerTilesVecGreedy(const NpuBandContext &ctx, BandTilePlan &plan, A
         break;
       }
       plan.innerTiles[idx] = saturateToTileValue(fitTile);
-      axisTiles[idx] = fitTile;
       plan.multiVecAxisMask[idx] = (fitTile > 1) || reductionAxisMask[idx];
       if (candidate > 1 && fitTile < candidate) {
         break;
@@ -3445,7 +3383,6 @@ void computeInnerTilesVecGreedy(const NpuBandContext &ctx, BandTilePlan &plan, A
       continue;
     }
 
-    axisTiles[idx] = 1;
     int64_t fitTile = std::max<int64_t>(findMaxFittingTile(ctx, axisTiles, idx, candidate), 1);
     plan.innerTiles[idx] = saturateToTileValue(fitTile);
     plan.multiVecAxisMask[idx] = fitTile > 1;
@@ -3709,7 +3646,6 @@ SmallVector<int64_t, kSmallVectorSizeThree> findDynamicVectorCaseMaxTiles(const 
     if (tile == kInvalidTileSize) {
       break;
     }
-    axisTiles[axisIdx] = tile;
     if (hasRuntimeExtent(ctx.axes[axisIdx])) {
       firstDynamicAxis = i;
       break;
@@ -3736,7 +3672,6 @@ SmallVector<int64_t, kSmallVectorSizeThree> findDynamicVectorCaseMaxTiles(const 
     if (tile == kInvalidTileSize) {
       break;
     }
-    axisTiles[axisIdx] = tile;
     maxTiles.push_back(std::min(getAxisTileProduct(axisTiles), maxTiles.back()));
   }
   return maxTiles;
@@ -4422,13 +4357,53 @@ static void updateVectorInnerTiles(BandTilePlan &plan, ArrayRef<int64_t> tiles, 
   }
 }
 
+// Skip only widths whose simultaneous main + tail storage strictly exceeds
+// capacity. Keep the final grid point for the original axis hand-off.
+static int64_t nextVectorWidth(const PeakAnalysisResult &peak, int64_t n, int64_t width, int64_t step, int64_t cap) {
+  const int64_t a = peak.mainBits, b = peak.tailBits;
+  constexpr int64_t limit = std::numeric_limits<int32_t>::max();
+  if (!a || a > limit || b > limit || n > limit || width >= n || width <= step || cap < 0) return width - step;
+  const int64_t last = (width - 1) % step + 1;
+  width -= step;
+  if (width > cap / a) width -= ceilDivInt64(width - cap / a, step) * step;
+  while (width > last) {
+    const int64_t q = n / width, r = n % width;
+    const int64_t excess = a * width + b * r - cap;
+    if (excess <= 0) break;
+    // For candidate w-i*s, quotient q+i*k gives remainder r+i*d+i*i*k*s.
+    // Bound i so this stays below w-i*s, then drop the nonnegative quadratic.
+    const int64_t k = q * step / width, d = q * step % width;
+    const int64_t room = width - r - 1;
+    const int64_t upper = room / (d + step);
+    int64_t count = room / (d + step + k * step * upper);
+    const int64_t loss = a * step - b * d;
+    if (loss > 0) count = std::min(count, (excess - 1) / loss);
+    width -= (count + 1) * step;
+  }
+  return std::max(width, last);
+}
+
+// Splitting a reduction row when its prefix is vectorized would require
+// an extract/insert slice for the remainder of the carried tile.
+static bool mustPreserveReductionRow(const NpuBandContext &ctx, const BandTilePlan &plan, ArrayRef<int64_t> tiles) {
+  return ctx.lastAxisIsReduction && llvm::count(plan.multiVecAxisMask, true) > 1 && tiles.back() >= ctx.extents.back();
+}
+
+// A fixed outer tile or an increasingly fine dispatch keeps the pipeline
+// active. In both cases the peeled width is exactly extent % width.
+static bool canSkipVectorWidths(const NpuBandContext &ctx, size_t axis, int64_t first, int64_t step, unsigned outer,
+                                bool shared) {
+  auto loop = dyn_cast_or_null<scf::ForOp>(ctx.axes[axis]->getLoopOperation());
+  int64_t extent = 0;
+  const int64_t baseStep = std::max<int64_t>(1, ctx.axesAlignUnits[axis]);
+  return loop && getStaticTripCount(loop, extent) && extent == ctx.extents[axis] && first % baseStep == 0 &&
+         step % baseStep == 0 && (shared || outer == extent);
+}
+
 static bool shrinkVectorTile(const NpuBandContext &ctx, BandTilePlan &plan, MutableArrayRef<int64_t> tiles,
                              size_t vectorAxis, bool keepDispatchTile = false) {
   auto outer = plan.outerTiles;
-  // Preserve the complete row when a reduction also vectorizes its prefix.
-  // Splitting its carried tile at a remainder needs an extract/insert slice.
-  const bool wholeReduction =
-    ctx.lastAxisIsReduction && llvm::count(plan.multiVecAxisMask, true) > 1 && tiles.back() >= ctx.extents.back();
+  const bool wholeReduction = mustPreserveReductionRow(ctx, plan, tiles);
   for (size_t i = 0; i < tiles.size(); ++i) {
     const size_t axis = wholeReduction ? i : tiles.size() - 1 - i;
     if (tiles[axis] <= 1) continue;
@@ -4439,11 +4414,20 @@ static bool shrinkVectorTile(const NpuBandContext &ctx, BandTilePlan &plan, Muta
       plan.dispatchAxis || step != baseStep ? ((tiles[axis] - 1) / step) * step : tiles[axis] - step;
     const bool shared =
       !keepDispatchTile && (plan.dispatchAxis ? axis == *plan.dispatchAxis : outer[axis] == plan.innerTiles[axis]);
-    for (int64_t width = first; width > 0; width -= step) {
+    const int64_t cap = ctx.vecUbLimitBytes * kBitsPerByte;
+    const bool stable = !wholeReduction && canSkipVectorWidths(ctx, axis, first, step, outer[axis], shared);
+    int64_t next = first;
+    for (int64_t width = first; width > 0; width = next) {
+      next = width - step;
       if (wholeReduction && axis + 1 == tiles.size() && ctx.extents[axis] % width != 0) continue;
       tiles[axis] = width;
       if (shared) outer[axis] = saturateToTileValue(width);
-      if (!fitsVecUbLimit(ctx, tiles, outer)) continue;
+      const auto peak = computeVectorPeakReserve(ctx, tiles, outer);
+      if (!peak.valid) continue;
+      if (peak.PeakBits > cap) {
+        if (stable) next = nextVectorWidth(peak, ctx.extents[axis], width, step, cap);
+        continue;
+      }
       updateVectorInnerTiles(plan, tiles, vectorAxis);
       plan.outerTiles = outer;
       return true;
