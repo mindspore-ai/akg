@@ -1,4 +1,4 @@
-// RUN: akg-opt %s --normalize | FileCheck %s
+// RUN: akg-opt %s --normalize --split-input-file | FileCheck %s
 
 // CHECK-LABEL: func.func @Fused_Pow_fusion_14397231247954220179(%arg0: memref<1xbf16>) -> memref<1xbf16> attributes {OperatorType = "Default", compute_capability = "", hacc.function_kind = #hacc.function_kind<HOST>, mindspore_kernel, process = "aicore"} {
 // CHECK:  %c-1_i32 = arith.constant -1 : i32
@@ -33,4 +33,43 @@ func.func @Fused_Pow_fusion_14397231247954220179(%arg0: memref<1xbf16>) -> memre
 %3 = arith.truncf %2 : f32 to bf16
 affine.store %3, %alloc[0] : memref<1xbf16>
 return %alloc : memref<1xbf16>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @log1p_scalar_f32(%arg0: memref<4xf32>) -> memref<4xf32> {
+// CHECK:  %cst = arith.constant 1.000000e+00 : f32
+// CHECK:  %0 = affine.load %arg0[0] : memref<4xf32>
+// CHECK:  %1 = arith.addf %0, %cst : f32
+// CHECK:  %2 = math.log %1 : f32
+// CHECK:  affine.store %2, %alloc[0] : memref<4xf32>
+// CHECK:  return %alloc : memref<4xf32>
+// CHECK:}
+
+func.func @log1p_scalar_f32(%arg0: memref<4xf32>) -> memref<4xf32> {
+%alloc = memref.alloc() {alignment = 64 : i64} : memref<4xf32>
+%0 = affine.load %arg0[0] : memref<4xf32>
+%1 = math.log1p %0 : f32
+affine.store %1, %alloc[0] : memref<4xf32>
+return %alloc : memref<4xf32>
+}
+
+// CHECK-LABEL: func.func @log1p_tensor_f16(%arg0: tensor<4xf16>) -> tensor<4xf16> {
+// CHECK:  %[[ONE:.*]] = arith.constant 1.000000e+00 : f16
+// CHECK:  %[[ADD:.*]] = arith.addf %{{.*}}, %[[ONE]] : f16
+// CHECK:  %[[LOG:.*]] = math.log %[[ADD]] : f16
+// CHECK:  linalg.yield %[[LOG]] : f16
+// CHECK:}
+
+// -----
+
+#map0 = affine_map<(d0) -> (d0)>
+func.func @log1p_tensor_f16(%arg0: tensor<4xf16>) -> tensor<4xf16> {
+%init = tensor.empty() : tensor<4xf16>
+%0 = linalg.generic {indexing_maps = [#map0, #map0], iterator_types = ["parallel"]} ins(%arg0 : tensor<4xf16>) outs(%init : tensor<4xf16>) {
+^bb0(%in: f16, %out: f16):
+%1 = math.log1p %in : f16
+linalg.yield %1 : f16
+} -> tensor<4xf16>
+return %0 : tensor<4xf16>
 }
