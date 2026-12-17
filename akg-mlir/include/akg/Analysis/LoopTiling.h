@@ -39,6 +39,7 @@ namespace autotiling {
 
 inline constexpr llvm::StringLiteral kParallelAxisAttr = "parallel__axis";
 inline constexpr llvm::StringLiteral kSingleAxisStaticLoopAttr = "akg.single_axis_static_loop";
+inline constexpr size_t kMaxPtoVectorRank = 2;
 
 constexpr unsigned kInvalidTilingSelectorIndex = std::numeric_limits<unsigned>::max();
 
