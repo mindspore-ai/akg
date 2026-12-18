@@ -8,6 +8,7 @@
 #ifndef COMPILER_INCLUDE_AKG_ANALYSIS_MEMORY_ANALYSIS_H_
 #define COMPILER_INCLUDE_AKG_ANALYSIS_MEMORY_ANALYSIS_H_
 
+#include <memory>
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -41,9 +42,15 @@ struct PeakAnalysisResult {
   int64_t PeakBits{-1};
   bool valid{false};
   bool hasVecAllocations{false};
+  // Simultaneously live storage, in bits per column of the main and peeled tiles.
+  int64_t mainBits = 0;
+  int64_t tailBits = 0;
 };
 
-void estimatePeakForTiling(const PeakAnalysisInput &input, PeakAnalysisResult &out);
+class MemoryPeakEstimator;
+using PeakAnalysisCache = std::shared_ptr<const MemoryPeakEstimator>;
+
+void estimatePeakForTiling(const PeakAnalysisInput &input, PeakAnalysisResult &out, PeakAnalysisCache *cache = nullptr);
 
 void setTileUpperBoundForLoop(PeakAnalysisInput &input, scf::ForOp forOp, int64_t tileUpperBound);
 
