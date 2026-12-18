@@ -67,7 +67,7 @@ def torch_normalize_dtype(dtype):
         import ml_dtypes  # pylint: disable=import-outside-toplevel
         return getattr(ml_dtypes, dtype)
     if dtype == "bfloat16":
-        from bfloat16 import bfloat16  # pylint: disable=import-outside-toplevel
+        from ml_dtypes import bfloat16  # pylint: disable=import-outside-toplevel
         return bfloat16
     return dtype
 
