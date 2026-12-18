@@ -1365,6 +1365,14 @@ def torch_sqrt_str(inputs, output, attr):
     )
 
 
+def torch_abs_str(inputs, output, attr):
+    """gen torch abs string"""
+    return (
+        f"{output[0]['tensor_name']} = np.abs("
+        f"{get_input(inputs[0][0])})"
+    )
+
+
 def torch_relu_str(inputs, output, attr):
     """gen torch relu string"""
     return (
@@ -1593,6 +1601,30 @@ def torch_bitwise_and_str(inputs, output, attr):
     )
 
 
+def torch_ne_scalar_str(inputs, output, attr):
+    """gen torch scalar not-equal string"""
+    return (
+        f"{output[0]['tensor_name']} = np.not_equal("
+        f"{get_input(inputs[0][0])}, {format_py_value(get_input(inputs[1][0]))})"
+    )
+
+
+def torch_maximum_str(inputs, output, attr):
+    """gen torch maximum string"""
+    return (
+        f"{output[0]['tensor_name']} = np.maximum("
+        f"{get_input(inputs[0][0])}, {get_input(inputs[1][0])})"
+    )
+
+
+def torch_log1p_str(inputs, output, attr):
+    """gen torch log1p string"""
+    return (
+        f"{output[0]['tensor_name']} = np.log1p("
+        f"{get_input(inputs[0][0])})"
+    )
+
+
 def torch_bitwise_or_str(inputs, output, attr):
     """gen torch bitwise or string"""
     return (
@@ -1722,6 +1754,7 @@ def get_op_dsl_torch_mlir():
         "Torch.aten.max.dim": torch_max_dim_str,
         "Torch.aten.neg": torch_neg_str,
         "Torch.aten.sqrt": torch_sqrt_str,
+        "Torch.aten.abs": torch_abs_str,
         "Torch.aten.relu": torch_relu_str,
         "Torch.prim.listconstruct": torch_listconstruct_str,
         "Torch.aten.view": torch_view_str,
@@ -1750,6 +1783,7 @@ def get_op_dsl_torch_mlir():
         "Torch.aten.log": torch_log_str,
         "Torch.aten.bitwiseNot": torch_bitwise_not_str,
         "Torch.aten.bitwiseAnd": torch_bitwise_and_str,
+        "Torch.aten.bitwiseAnd.scalar": torch_bitwise_and_str,
         "Torch.aten.bitwiseAnd.tensor": torch_bitwise_and_str,
         "Torch.aten.bitwiseOr": torch_bitwise_or_str,
         "Torch.aten.bitwiseOr.tensor": torch_bitwise_or_str,
@@ -1758,6 +1792,9 @@ def get_op_dsl_torch_mlir():
         "Torch.vtensor.literal": torch_vtensor_literal_str,
         "Torch.aten.eq.scalar": torch_eq_scalar_str,
         "Torch.aten.eq.tensor": torch_eq_tensor_str,
+        "Torch.aten.ne.scalar": torch_ne_scalar_str,
+        "Torch.aten.maximum": torch_maximum_str,
+        "Torch.aten.log1p": torch_log1p_str,
         "Torch.aten.tanh": torch_tanh_str,
         "Torch.aten.unsqueeze": torch_unsqueeze_str,
         "Torch.aten.gt.tensor": torch_gt_tensor_str,
