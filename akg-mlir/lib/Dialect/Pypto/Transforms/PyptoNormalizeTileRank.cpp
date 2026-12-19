@@ -56,11 +56,24 @@ static bool hasTileAboveRankTwo(Operation *op) {
   return llvm::any_of(op->getOperands(), hasHighRank) || llvm::any_of(op->getResults(), hasHighRank);
 }
 
+static bool preservesOperandRank(Operation *op) {
+  if (auto slice = dyn_cast<pypto::SliceOp>(op)) return slice.getWindow().size() != 1;
+  return isa<pypto::LoadOp, pypto::ReshapeOp, pypto::TileFullOp, pypto::AssembleOp,
+             pypto::CreateTileOp, pypto::AssignOp, pypto::ReductionOp>(op);
+}
+
 static void promoteResultTypes(Operation *op) {
   for (Value result : op->getResults()) {
     auto type = dyn_cast<TileType>(result.getType());
     if (type && type.getRank() == 1) {
       result.setType(promoteTileType(type));
+      for (OpOperand &use : llvm::make_early_inc_range(result.getUses())) {
+        if (!preservesOperandRank(use.getOwner())) continue;
+        OpBuilder builder(use.getOwner());
+        auto view = builder.create<pypto::ReshapeOp>(use.getOwner()->getLoc(), type, result, ValueRange{},
+                                                    ValueRange{});
+        use.set(view.getResult());
+      }
     }
   }
 }
@@ -73,10 +86,134 @@ static void promoteTileOperands(Operation *op) {
     auto type = cast<TileType>(operand.get().getType());
     auto promoted = promoteTileType(type);
     // A leading singleton preserves the valid region through reshape inference.
-    // Explicit extents would emit an additional slice and intersect that region again.
+    // Explicit extents change the lowering path for broadcast consumers.
     auto reshape = builder.create<pypto::ReshapeOp>(op->getLoc(), promoted, operand.get(), ValueRange{}, ValueRange{});
     operand.set(reshape.getResult());
   }
+}
+
+static void normalizeSlice(pypto::SliceOp slice) {
+  if (slice.getWindow().size() != 1 || !isa<TileType>(slice.getSource().getType())) return;
+  promoteTileOperands(slice);
+  OpBuilder builder(slice);
+  Value zero = builder.create<arith::ConstantIndexOp>(slice.getLoc(), 0);
+  slice.getOffsetsMutable().assign(ValueRange{zero, slice.getOffsets().front()});
+  slice.setWindowAttr(builder.getDenseI64ArrayAttr({1, slice.getWindow().front()}));
+  if (auto dropped = slice.getDropDims(); dropped && !dropped->empty()) {
+    // A scalar slice drops both the new row axis and the original unit axis.
+    slice.setDropDimsAttr(builder.getDenseI64ArrayAttr({0, 1}));
+  } else {
+    promoteResultTypes(slice);
+  }
+}
+
+static Type flattenDestinationType(Type type) {
+  auto shaped = dyn_cast<ShapedType>(type);
+  if (!shaped || shaped.getRank() < 1) return {};
+
+  if (shaped.getRank() == 2) return {};
+
+  int64_t rows = 1;
+  for (int64_t dim : shaped.getShape().drop_back()) {
+    if (ShapedType::isDynamic(dim)) return {};
+    rows *= dim;
+  }
+
+  SmallVector<int64_t> shape{rows, shaped.getShape().back()};
+  if (auto memref = dyn_cast<MemRefType>(type)) {
+    return MemRefType::get(shape, memref.getElementType(), memref.getLayout(), memref.getMemorySpace());
+  }
+  if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+    return RankedTensorType::get(shape, tensor.getElementType(), tensor.getEncoding());
+  }
+  return {};
+}
+
+static bool isColumnTileForHighRankDestination(TileType tile, ShapedType destination) {
+  return tile.getRank() == 2 && tile.getShape()[1] == 1 && destination.getRank() > 2;
+}
+
+static void flattenStoreDestination(pypto::StoreOp store, OpBuilder &builder, Value &destination,
+                                    SmallVectorImpl<Value> &offsets, ShapedType destinationShape,
+                                    Type destinationType) {
+  OpBuilder destinationBuilder(store);
+  if (Operation *definition = destination.getDefiningOp()) {
+    destinationBuilder.setInsertionPointAfter(definition);
+  } else if (auto func = store->getParentOfType<func::FuncOp>()) {
+    destinationBuilder.setInsertionPointToStart(&func.getBody().front());
+  }
+  destination = destinationBuilder
+                  .create<pypto::ReshapeOp>(store.getLoc(), destinationType, destination, ValueRange{}, ValueRange{})
+                  .getResult();
+
+  SmallVector<Value> flattenedOffsets;
+  Value linear = builder.create<arith::ConstantIndexOp>(store.getLoc(), 0);
+  for (int64_t i = 0; i < destinationShape.getRank() - 1; ++i) {
+    if (i != 0) {
+      Value dim = builder.create<arith::ConstantIndexOp>(store.getLoc(), destinationShape.getShape()[i]);
+      linear = builder.create<arith::MulIOp>(store.getLoc(), linear, dim);
+    }
+    linear = builder.create<arith::AddIOp>(store.getLoc(), linear, offsets[i]);
+  }
+  flattenedOffsets.push_back(linear);
+  flattenedOffsets.push_back(offsets.back());
+  offsets = std::move(flattenedOffsets);
+}
+
+static Value normalizeStoreValue(pypto::StoreOp store, OpBuilder &builder, TileType tile, ShapedType destinationShape,
+                                 bool columnTileToHighRankDestination) {
+  Value value = store.getValue();
+  bool columnTileForScalarB64 = tile.getElementType().isInteger(64) && destinationShape.hasStaticShape() &&
+                                destinationShape.getNumElements() == 1;
+  if (columnTileForScalarB64) {
+    SmallVector<int64_t> columnShape{tile.getNumElements(), 1};
+    auto storeTileType = TileType::get(tile.getElementType(), columnShape);
+    return builder.create<pypto::ReshapeOp>(store.getLoc(), storeTileType, value, ValueRange{}, ValueRange{})
+        .getResult();
+  }
+  bool needsRowTile = tile.getRank() == 1 ||
+                      (tile.getRank() == 2 && destinationShape.getRank() == 1 && tile.getShape()[1] == 1);
+  if (needsRowTile) {
+    SmallVector<int64_t> rowShape{1, tile.getNumElements()};
+    auto storeTileType = TileType::get(tile.getElementType(), rowShape);
+    return builder.create<pypto::ReshapeOp>(store.getLoc(), storeTileType, value, ValueRange{}, ValueRange{})
+        .getResult();
+  }
+  if (columnTileToHighRankDestination) {
+    Value one = builder.create<arith::ConstantIndexOp>(store.getLoc(), 1);
+    return builder.create<pypto::ReshapeOp>(store.getLoc(), tile, value, ValueRange{}, ValueRange{one, one})
+        .getResult();
+  }
+  return value;
+}
+
+static void normalizeStore(pypto::StoreOp store) {
+  auto tile = dyn_cast<TileType>(store.getValue().getType());
+  if (!tile || (tile.getRank() != 1 && tile.getRank() != 2)) return;
+
+  OpBuilder builder(store);
+  Value destination = store.getDest();
+  SmallVector<Value> offsets(store.getOffsets().begin(), store.getOffsets().end());
+  auto destinationShape = dyn_cast<ShapedType>(destination.getType());
+  if (!destinationShape) return;
+
+  bool columnTileToHighRankDestination = isColumnTileForHighRankDestination(tile, destinationShape);
+  bool needsFlattenedDestination = destinationShape.getRank() != 2;
+  if (needsFlattenedDestination) {
+    Type destinationType = flattenDestinationType(destination.getType());
+    if (!destinationType) return;
+    flattenStoreDestination(store, builder, destination, offsets, destinationShape, destinationType);
+  }
+
+  Value value = normalizeStoreValue(store, builder, tile, destinationShape, columnTileToHighRankDestination);
+  if (destinationShape.getRank() == 2 && offsets.size() == 1) {
+    Value zero = builder.create<arith::ConstantIndexOp>(store.getLoc(), 0);
+    offsets.insert(offsets.begin(), zero);
+  }
+
+  SmallVector<Value> operands{value, destination};
+  llvm::append_range(operands, offsets);
+  store->setOperands(operands);
 }
 
 // Fold select((select(mask, zeros, one) == one), a, b) to select(mask, b, a).
@@ -143,8 +280,15 @@ struct PyptoNormalizeTileRankPass : impl::PyptoNormalizeTileRankBase<PyptoNormal
       if (!isa_and_nonnull<pypto::PyptoDialect>(op->getDialect())) {
         return;
       }
-      if (isa<pypto::LoadOp, pypto::StoreOp, pypto::ReshapeOp, pypto::SliceOp, pypto::TileFullOp,
-              pypto::CreateTileOp, pypto::AssignOp, pypto::ReductionOp>(op)) {
+      if (auto store = dyn_cast<pypto::StoreOp>(op)) {
+        normalizeStore(store);
+        return;
+      }
+      if (auto slice = dyn_cast<pypto::SliceOp>(op)) {
+        normalizeSlice(slice);
+        return;
+      }
+      if (preservesOperandRank(op)) {
         return;
       }
       if (!hasRankOneTile(op) || hasTileAboveRankTwo(op)) {

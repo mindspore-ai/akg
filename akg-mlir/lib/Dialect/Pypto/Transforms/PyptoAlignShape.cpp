@@ -792,6 +792,8 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
   }
 
   LogicalResult collectConstraints(Operation *op) {
+    if (auto assemble = dyn_cast<pypto::AssembleOp>(op))
+      return equalShapes(ValueRange{assemble.getTarget(), assemble.getResult()});
     if (auto reduction = dyn_cast<pypto::ReductionOp>(op)) return collectRowReductionConstraints(reduction);
     if (auto transpose = dyn_cast<pypto::TransposeOp>(op)) return collectTransposeConstraints(transpose);
     if (auto assign = dyn_cast<pypto::AssignOp>(op)) {
@@ -1208,7 +1210,8 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
           llvm::any_of(it->second, [](int64_t dim) { return dim < 0; }))
         return op->emitError("shape alignment requires static allocation bounds");
       if (!isSameShapeOp(op) &&
-          !isa<pypto::LoadOp, pypto::TileFullOp, pypto::ReshapeOp, pypto::TransposeOp, pypto::SliceOp>(op) &&
+          !isa<pypto::LoadOp, pypto::TileFullOp, pypto::ReshapeOp, pypto::TransposeOp, pypto::SliceOp,
+               pypto::AssembleOp>(op) &&
           !isAccumulatorSlot(result) && !isXorScratch(result) && !op->getName().getStringRef().contains("_expand_") &&
           !llvm::is_contained(rowReductions, dyn_cast<pypto::ReductionOp>(op)))
         return op->emitError("shape alignment reached an unsupported producer");

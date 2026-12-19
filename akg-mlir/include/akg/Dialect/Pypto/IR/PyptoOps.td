@@ -612,6 +612,20 @@ def Pypto_StoreOp : Pypto_Op<"store"> {
   let hasVerifier = 1;
 }
 
+def Pypto_AssembleOp : Pypto_Op<"assemble"> {
+  let summary = "Assemble a source tile into a target tile at an offset";
+  let description = [{
+    Updates the target tile with the source tile at the specified offset and
+    returns the updated target tile. The emitpy lowering emits ``pl.assemble``.
+  }];
+  let arguments = (ins AnyType:$target, AnyType:$source, Variadic<Index>:$offsets);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    $target `,` $source `[` $offsets `]` attr-dict
+    `:` type($target) `,` type($source) `->` type($result)
+  }];
+}
+
 //===----------------------------------------------------------------------===//
 // H. SPMD and loop structure
 //

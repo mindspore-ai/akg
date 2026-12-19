@@ -27,7 +27,6 @@ func.func @test_elementwise(%arg0 : memref<32x32xf32>, %arg1 : memref<32x32xf32>
 func.func @test_tile_ops(%arg0 : !npuvector<8x16xf32>, %arg1 : f32, %out : memref<f32>) {
   // CHECK-LABEL: def test_tile_ops(
   // CHECK: inputs: pl.Tensor{{.*}}pl.FP32], inputs_0: pl.Scalar{{.*}}pl.FP32], inputs_1: pl.Out{{.*}}pl.FP32
-  // CHECK: [[OUT:var_[0-9]+]] = pl.reshape(inputs_1, [1, 1])
   // CHECK: with pl.at(level=pl.Level.CORE_GROUP):
   // Tile parameters are loaded into tiles at the entry.
   // CHECK: {{.*}} = pl.load(inputs,
@@ -42,7 +41,7 @@ func.func @test_tile_ops(%arg0 : !npuvector<8x16xf32>, %arg1 : f32, %out : memre
   // CHECK: [[SUM:var_[0-9]+]] = pl.row_sum([[ROW]], [[TMP]])
   // CHECK-NOT: pl.read(
   // CHECK-NOT: pl.write(
-  // CHECK-NEXT: pl.store([[SUM]], [0, 0], [[OUT]])
+  // CHECK-NEXT: pl.store([[SUM]], [0], inputs_1)
   // CHECK: return inputs_1
 
   %t = npuvector.transpose %arg0, [1, 0] : !npuvector<8x16xf32> to !npuvector<16x8xf32>
@@ -60,7 +59,6 @@ func.func @test_tile_ops(%arg0 : !npuvector<8x16xf32>, %arg1 : f32, %out : memre
 func.func @test_rank1_full_reduction(%arg0 : !npuvector<3072xf32>, %out : memref<f32>) {
   // CHECK-LABEL: def test_rank1_full_reduction(
   // CHECK: inputs: pl.Tensor{{.*}}pl.FP32], inputs_0: pl.Out{{.*}}pl.FP32
-  // CHECK: [[OUT:var_[0-9]+]] = pl.reshape(inputs_0, [1, 1])
   // CHECK: with pl.at(level=pl.Level.CORE_GROUP):
   // Reshape the rank-1 input to a single row and reduce it on device.
   // CHECK: [[IN:var_[0-9]+]] = pl.load(inputs,
@@ -69,7 +67,7 @@ func.func @test_rank1_full_reduction(%arg0 : !npuvector<3072xf32>, %out : memref
   // CHECK: [[SUM:var_[0-9]+]] = pl.row_sum([[ROW]], [[TMP]])
   // CHECK-NOT: pl.read(
   // CHECK-NOT: pl.write(
-  // CHECK-NEXT: pl.store([[SUM]], [0, 0], [[OUT]])
+  // CHECK-NEXT: pl.store([[SUM]], [0], inputs_0)
   // CHECK: return inputs_0
 
   %r = npuvector.reduction <add>, %arg0 : !npuvector<3072xf32> into !npuvector.f32
@@ -91,7 +89,6 @@ func.func @test_tensor_view(%arg0 : memref<64x64xi32>, %arg1 : memref<64x64xi32>
   // CHECK: {{.*}} = pl.reshape(inputs_0, [4096])
   // CHECK: with pl.at(level=pl.Level.CORE_GROUP):
   // CHECK: {{.*}} = pl.load({{.*}}, [0], [4096])
-  // CHECK: {{.*}} = pl.reshape({{.*}}, [1, 4096])
   // CHECK: pl.store(
   // CHECK: return inputs_0
 
