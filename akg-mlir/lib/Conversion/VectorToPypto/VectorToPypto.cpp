@@ -723,16 +723,82 @@ static Type pyptoLoadType(Type source, Value tensor, ValueRange extents) {
   return result;
 }
 
+// A reshape's extents may name a different allocation from its logical type.
+static bool hasKnownTileShape(pypto::TileType type, ValueRange extents) {
+  if (!type || !type.hasStaticShape() || !type.getRank()) return false;
+  if (extents.empty()) return true;
+  for (auto [extent, dim] : llvm::zip_equal(extents, type.getShape()))
+    if (constIndexValue(extent) != dim) return false;
+  return true;
+}
+
+// A rectangular valid window survives insertion/removal of full unit axes.
+// Never flatten partial rows by multiplying valid extents: that would turn
+// padding between the rows into live elements.
+static FailureOr<SmallVector<Value>> mapReshapeWindow(pypto::ReshapeOp inner, ArrayRef<int64_t> dst,
+                                                     OpBuilder &builder, Location loc) {
+  auto src = cast<pypto::TileType>(inner.getResult().getType()).getShape();
+  auto valid = inner.getValidExtents();
+  if (valid.size() != src.size()) return failure();
+  SmallVector<Value> window;
+  size_t i = 0;
+  for (int64_t dim : dst) {
+    if (dim == 1) {
+      window.push_back(Value());
+      continue;
+    }
+    while (i < src.size() && src[i] == 1 && constIndexValue(valid[i]) == 1) ++i;
+    if (i == src.size() || src[i] != dim) return failure();
+    window.push_back(valid[i++]);
+  }
+  for (; i < src.size(); ++i)
+    if (src[i] != 1 || constIndexValue(valid[i]) != 1) return failure();
+  Value one;
+  for (Value &v : window) {
+    if (v) continue;
+    if (!one) one = builder.create<arith::ConstantIndexOp>(loc, 1);
+    v = one;
+  }
+  return window;
+}
+
+// Fold views before insertion. During dialect conversion the source may still
+// be needed by other users, including users not yet remapped by the driver.
+static Value createReshape(OpBuilder &builder, Location loc, Type type, Value source,
+                           ValueRange extents = {}, ValueRange valid = {}) {
+  auto dst = dyn_cast<pypto::TileType>(type);
+  SmallVector<Value> window;
+  while (dst && dst.getRank()) {
+    auto src = dyn_cast<pypto::TileType>(source.getType());
+    if (!src || !src.getRank() || src.getElementType() != dst.getElementType()) break;
+    // All-unit views distinguish rows from columns for the alignment pass.
+    if (llvm::all_of(src.getShape(), [](int64_t dim) { return dim == 1; })) {
+      break;
+    }
+    if (src == dst && valid.empty() && hasKnownTileShape(dst, extents)) return source;
+    auto inner = source.getDefiningOp<pypto::ReshapeOp>();
+    if (!inner || !hasKnownTileShape(src, inner.getExtents())) break;
+    auto base = dyn_cast<pypto::TileType>(inner.getSource().getType());
+    if (!base || !base.getRank() || base.getElementType() != dst.getElementType()) break;
+    if (!inner.getValidExtents().empty()) {
+      if (!valid.empty() || !hasKnownTileShape(dst, extents)) break;
+      auto mappedWindow = mapReshapeWindow(inner, dst.getShape(), builder, loc);
+      if (failed(mappedWindow)) break;
+      window = std::move(*mappedWindow);
+      valid = window;
+    }
+    source = inner.getSource();
+  }
+  return builder.create<pypto::ReshapeOp>(loc, type, source, extents, valid);
+}
+
 /// Views `input` as a `[rows, cols]` tile (`pypto.reshape`);
 /// convert-pypto-to-emitpy lowers it into `pl.reshape(input, [rows, cols])`.
 static Value reshapeTileOp(ConversionPatternRewriter &rewriter, Location loc, Value input, int64_t rows, int64_t cols,
                            Type elemType) {
   assert(pyptoDtypeName(elemType) && "caller validated the element type");
-  return rewriter.create<pypto::ReshapeOp>(
-    loc,
-    pyptoExtentType(pypto::TileType::get(rewriter.getContext(), elemType, SmallVector<int64_t>{rows, cols}),
-                    ValueRange()),
-    mapped(rewriter, input), ValueRange(), ValueRange());
+  auto type = pypto::TileType::get(elemType, {rows, cols});
+  return createReshape(rewriter, loc, type, mapped(rewriter, input));
 }
 
 //===----------------------------------------------------------------------===//
@@ -1033,7 +1099,7 @@ static Value createMaskUnpackBranch(Location loc, Type type, ArrayRef<int64_t> a
   if (validExtents.empty()) {
     return full;
   }
-  return rewriter.create<pypto::ReshapeOp>(loc, type, full, ValueRange(extents), ValueRange(validExtents));
+  return createReshape(rewriter, loc, type, full, ValueRange(extents), ValueRange(validExtents));
 }
 
 static SmallVector<Value> commonMaskOperandValidExtents(Value mask) {
@@ -1331,7 +1397,25 @@ static Value viewZeroDimTransferBuffer(ConversionPatternRewriter &rewriter, Loca
   rewriter.setInsertionPointToStart(buffer.getOwner());
   auto type = cast<MemRefType>(buffer.getType());
   auto viewType = MemRefType::get(shape, type.getElementType(), MemRefLayoutAttrInterface{}, type.getMemorySpace());
-  return rewriter.create<pypto::ReshapeOp>(loc, viewType, mapped(rewriter, buffer), ValueRange{}, ValueRange{});
+  return createReshape(rewriter, loc, viewType, mapped(rewriter, buffer));
+}
+
+// Gather-mask supports FP16/FP32/INT16/INT32. BF16 uses an INT16
+// reinterpretation because the backend has no native BF16 gather form.
+static bool supportsInterleavedGather(Type type) {
+  return type.isBF16() || type.isF16() || type.isF32() || type.isInteger(16) || type.isInteger(32);
+}
+
+static Value addSliceOffset(OpBuilder &builder, Location loc, Value offset, Value windowOffset) {
+  auto windowCst = constIndexValue(windowOffset);
+  if (windowCst && *windowCst == 0) {
+    return offset;
+  }
+  auto offsetCst = constIndexValue(offset);
+  if (windowCst && offsetCst) {
+    return builder.create<arith::ConstantIndexOp>(loc, *offsetCst + *windowCst);
+  }
+  return builder.create<arith::AddIOp>(loc, builder.getIndexType(), offset, windowOffset);
 }
 
 template <typename TransferReadOp>
@@ -1360,6 +1444,7 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
       return success();
     }
     if constexpr (std::is_same_v<TransferReadOp, npuvector::TransferReadOp>) {
+      if (succeeded(rewriteInterleavedRead(op, shaped, rewriter))) return success();
       if (!shaped.hasStaticShape()) {
         return rewriteDynamicRead(op, shaped, rewriter);
       }
@@ -1371,6 +1456,71 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
   }
 
  private:
+  // The collapse fold has already restored the singleton channel axis.
+  // Read the packed pair from GM and select the channel in the tile.
+  static bool isInterleavedReadCandidate(npuvector::TransferReadOp op, ShapedType shaped) {
+    auto view = op.getSource().getDefiningOp<memref::SubViewOp>();
+    return view && shaped.getRank() == 2 && supportsInterleavedGather(shaped.getElementType()) &&
+           view.hasUnitStride() &&
+           view.getOffsets().empty() && view.getType().getRank() == 4 && view.getType().getShape().back() == 1 &&
+           matchPattern(op.getIndices().back(), m_Zero()) && op->getParentOfType<pypto::SpmdOp>();
+  }
+
+  static bool hasInterleavedSourceLayout(npuvector::TransferReadOp op, memref::SubViewOp view,
+                                         ConversionPatternRewriter &rewriter) {
+    auto split = view.getSource().getDefiningOp<memref::ExpandShapeOp>();
+    auto map = op.getPermutationMap();
+    auto type = view.getSourceType();
+    return split && map && map->getResult(0) == rewriter.getAffineDimExpr(1) &&
+           map->getResult(1) == rewriter.getAffineDimExpr(2) && type.hasStaticShape() &&
+           type.getLayout().isIdentity() && type.getRank() == 4 && type.getDimSize(3) == 2 &&
+           split.getSrcType().getLayout().isIdentity() && split.getSrcType().getRank() == 3 &&
+           split.getSrcType().getShape().take_front(2) == type.getShape().take_front(2);
+  }
+
+  static LogicalResult rewriteInterleavedRead(npuvector::TransferReadOp op, ShapedType shaped,
+                                              ConversionPatternRewriter &rewriter) {
+    auto view = op.getSource().getDefiningOp<memref::SubViewOp>();
+    if (!isInterleavedReadCandidate(op, shaped)) return failure();
+    auto split = view.getSource().getDefiningOp<memref::ExpandShapeOp>();
+    if (!hasInterleavedSourceLayout(op, view, rewriter)) return failure();
+    auto bounds = npuReadAllocationShape(op.getVector(), op);
+    int64_t cols = shaped.getDimSize(1);
+    if (!bounds || bounds->front() <= 0 || cols <= 0 || cols % 16 != 0 || bounds->back() != cols)
+      return failure();
+    int64_t rows = bounds->front();
+    Location loc = op.getLoc();
+    Type elem = shaped.getElementType();
+    auto index = [&](int64_t n) -> Value { return rewriter.create<arith::ConstantIndexOp>(loc, n); };
+    auto offsets = mapped(rewriter, op.getIndices().drop_back());
+    auto starts = view.getStaticOffsets();
+    for (unsigned i = 0; i < offsets.size(); ++i)
+      if (starts[i]) offsets[i] = addSliceOffset(rewriter, loc, offsets[i], index(starts[i]));
+    offsets.back() = rewriter.create<arith::MulIOp>(loc, offsets.back(), index(2));
+    SmallVector<Value> padded, valid;
+    if (shaped.isDynamicDim(0)) {
+      padded = {index(1), index(rows), index(2 * cols)};
+      valid = {padded.front(), mapped(rewriter, op.getDynamicSizes().front()), padded.back()};
+    }
+    auto wide = pypto::TileType::get(elem, {1, rows, 2 * cols});
+    Value load = rewriter.create<pypto::LoadOp>(loc, wide, mapped(rewriter, split.getSrc()), offsets, padded, valid);
+    auto matrix = pypto::TileType::get(elem, {rows, 2 * cols});
+    Value input = createReshape(rewriter, loc, matrix, load, {}, ValueRange(valid).take_back(valid.empty() ? 0 : 2));
+    // BF16 has no native gather-mask form; preserve the bits through INT16.
+    Type gatherElem = elem.isBF16() ? rewriter.getI16Type() : elem;
+    if (elem.isBF16()) {
+      input = rewriter.create<pypto::ReinterpretViewOp>(
+          loc, pypto::TileType::get(gatherElem, matrix.getShape()), input);
+    }
+    auto result = pypto::TileType::get(elem, {rows, cols});
+    Value channel = rewriter.create<pypto::GatherMaskOp>(
+        loc, pypto::TileType::get(gatherElem, result.getShape()), input, rewriter.getI64IntegerAttr(starts.back() + 1));
+    if (elem.isBF16()) channel = rewriter.create<pypto::ReinterpretViewOp>(loc, result, channel);
+    if (!valid.empty()) channel = createReshape(rewriter, loc, result, channel, {}, ValueRange{valid[1], index(cols)});
+    rewriter.replaceOp(op, channel);
+    return success();
+  }
+
   static bool feedsRowReduction(TransferReadOp op) {
     if constexpr (std::is_same_v<TransferReadOp, npuvector::TransferReadOp>) {
       if (op.getVector().hasOneUse()) {
@@ -1434,7 +1584,7 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
     if (resultShape.empty()) {
       resultShape.push_back(1);
     }
-    rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, tileType(resultShape), load, ValueRange{}, ValueRange{});
+    rewriter.replaceOp(op, createReshape(rewriter, op.getLoc(), tileType(resultShape), load));
     return success();
   }
 
@@ -1563,9 +1713,8 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
       rewriter.create<pypto::LoadOp>(loc, pyptoLoadType(op.getVector().getType(), op.getSource(), ValueRange(srcShape)),
                                      mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()),
                                      mapped(rewriter, ValueRange(srcShape)), mapped(rewriter, ValueRange(srcValid)));
-    rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op,
-                                                  pyptoExtentType(op.getVector().getType(), ValueRange(tileExtents)),
-                                                  load, mapped(rewriter, ValueRange(tileExtents)), ValueRange());
+    rewriter.replaceOp(op, createReshape(rewriter, op.getLoc(), pyptoExtentType(op.getVector().getType(),
+                                         ValueRange(tileExtents)), load, mapped(rewriter, ValueRange(tileExtents))));
   }
 };
 
@@ -1633,7 +1782,16 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
   }
 
   static bool needsProjectedStore(std::optional<AffineMap> perm, ShapedType dest, ShapedType value) {
-    return (perm && !perm->isMinorIdentity()) ||
+    // Compare against the exact trailing-dimension map.  isMinorIdentity()
+    // also accepts projected maps that start at the first source dimension.
+    bool hasNonSuffixMap = false;
+    if (perm && dest && value) {
+      AffineMap suffixMap = AffineMap::getMinorIdentityMap(
+          static_cast<unsigned>(dest.getRank()), static_cast<unsigned>(value.getRank()),
+          perm->getContext());
+      hasNonSuffixMap = *perm != suffixMap;
+    }
+    return hasNonSuffixMap ||
            (value && dest && value.getRank() == 1 && dest.getRank() > 2);
   }
 
@@ -1811,10 +1969,7 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
     } else if (auto funcOp = op->template getParentOfType<func::FuncOp>()) {
       rewriter.setInsertionPointToStart(&funcOp.getBody().front());
     }
-    return rewriter
-                  .create<pypto::ReshapeOp>(loc, pyptoExtentType(viewType, ValueRange()),
-                                            mapped(rewriter, op.getSource()), ValueRange(), ValueRange())
-                  .getResult();
+    return createReshape(rewriter, loc, pyptoExtentType(viewType, ValueRange()), mapped(rewriter, op.getSource()));
   }
 
   static LogicalResult storeRankOneViaReshape(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
@@ -1868,6 +2023,88 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
     return {};
   }
 
+  static FailureOr<Value> projectedStoreRows(ConversionPatternRewriter &rewriter, TransferWriteOp op,
+                                             unsigned srcAxis, ArrayRef<int64_t> shape, ShapedType valueType,
+                                             Location loc) {
+    if (valueType.isDynamicDim(srcAxis)) {
+      Value rows = projectedStoreDynamicRows(rewriter, op.getVector(), srcAxis);
+      if (!rows) return rewriter.notifyMatchFailure(op, "cannot resolve projected store row count");
+      return rows;
+    }
+    return rewriter.create<arith::ConstantIndexOp>(loc, shape.front()).getResult();
+  }
+
+  static void prepareProjectedColumnStore(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
+                                          ShapedType destType, Type elem, unsigned axis, ArrayRef<int64_t> shape,
+                                          Value &input, Value &dest, SmallVector<Value> &offsets) {
+    input = reshapeTileOp(rewriter, loc, op.getVector(), 1, shape.front(), elem);
+    auto mem = dyn_cast<MemRefType>(destType);
+    if (!mem || !mem.hasStaticShape() || !mem.getLayout().isIdentity() || mem.getRank() <= 2 ||
+        mem.getNumElements() <= 0 || axis != 0)
+      return;
+    auto dims = mem.getShape();
+    int64_t pitch = mem.getNumElements() / dims.front();
+    auto type = MemRefType::get({dims.front(), pitch}, elem);
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      auto view = dest.getDefiningOp<pypto::ReshapeOp>();
+      if (view && view.getSource().getType() == type) {
+        dest = view.getSource();
+      } else {
+        if (auto *def = dest.getDefiningOp()) {
+          rewriter.setInsertionPointAfter(def);
+        } else {
+          rewriter.setInsertionPointToStart(cast<BlockArgument>(dest).getOwner());
+        }
+        dest = createReshape(rewriter, loc, type, dest);
+      }
+    }
+    Value col = offsets[1];
+    for (unsigned i = 2; i < offsets.size(); ++i) {
+      Value size = rewriter.create<arith::ConstantIndexOp>(loc, dims[i]);
+      col = rewriter.create<arith::MulIOp>(loc, col, size);
+      col = rewriter.create<arith::AddIOp>(loc, col, offsets[i]);
+    }
+    offsets = {offsets.front(), col};
+  }
+
+  static FailureOr<bool> emitProjectedStridedStore(ConversionPatternRewriter &rewriter, Location loc,
+                                                    TransferWriteOp op, ShapedType destType,
+                                                    ShapedType valueType, std::optional<AffineMap> perm,
+                                                    Value &input, ArrayRef<int64_t> shape,
+                                                    ArrayRef<unsigned> axes, Type elem) {
+    bool column = axes.size() == 1 && axes.front() != destType.getRank() - 1;
+    bool separatedRows = axes.size() == 2 && axes.back() == destType.getRank() - 1 && axes.front() + 1 != axes.back();
+    if (!column && !separatedRows) return false;
+
+    Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    unsigned srcAxis = column || cast<AffineDimExpr>(perm->getResult(0)).getPosition() == axes.front() ? 0 : 1;
+    FailureOr<Value> rowsResult = projectedStoreRows(rewriter, op, srcAxis, shape, valueType, loc);
+    if (failed(rowsResult)) return failure();
+    Value rows = *rowsResult;
+
+    Value dest = mapped(rewriter, op.getSource());
+    auto offsets = mapped(rewriter, op.getIndices());
+    unsigned axis = axes.front();
+    if (column) {
+      prepareProjectedColumnStore(rewriter, loc, op, destType, elem, axis, shape, input, dest, offsets);
+    }
+
+    auto loop = rewriter.create<pypto::RangeOp>(loc, zero, rows, one);
+    OpBuilder::InsertionGuard guard(rewriter);
+    Block *body = rewriter.createBlock(&loop.getBody(), {}, {rewriter.getIndexType()}, {loc});
+    Value iv = body->getArgument(0);
+    SmallVector<int64_t> rowShape{1, column ? 1 : shape.back()};
+    SmallVector<Value> start{zero, zero};
+    start[column ? 1 : 0] = iv;
+    Value row = rewriter.create<pypto::SliceOp>(loc, pypto::TileType::get(elem, rowShape), input,
+                                                rewriter.getDenseI64ArrayAttr(rowShape), start, DenseI64ArrayAttr{});
+    offsets[axis] = rewriter.create<arith::AddIOp>(loc, offsets[axis], iv);
+    rewriter.create<pypto::StoreOp>(loc, row, dest, offsets);
+    return true;
+  }
+
   static LogicalResult storeProjected(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
                                       ShapedType destType, ShapedType valueType, std::optional<AffineMap> perm) {
     Value input = mapped(rewriter, op.getVector());
@@ -1898,37 +2135,13 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
       std::swap(shape[i], shape[j]);
       input = rewriter.create<pypto::TransposeOp>(loc, pypto::TileType::get(elem, shape), input, i, j);
     }
-    if (axes.size() == 2 && axes.back() == destType.getRank() - 1 && axes.front() + 1 != axes.back()) {
-      // The rows are separated by intervening destination axes. Emit one
-      // contiguous row at a time so the backend cannot flatten away that stride.
-      Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
-      Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
-      Value rows;
-      unsigned srcAxis = cast<AffineDimExpr>(perm->getResult(0)).getPosition() == axes.front() ? 0 : 1;
-      Value source = op.getVector();
-      if (valueType.isDynamicDim(srcAxis)) {
-        rows = projectedStoreDynamicRows(rewriter, source, srcAxis);
-        if (!rows) return rewriter.notifyMatchFailure(op, "cannot resolve projected store row count");
-      } else {
-        rows = rewriter.create<arith::ConstantIndexOp>(loc, shape.front());
-      }
-      auto loop = rewriter.create<pypto::RangeOp>(loc, zero, rows, one);
-      OpBuilder::InsertionGuard guard(rewriter);
-      Block *body = rewriter.createBlock(&loop.getBody(), {}, {rewriter.getIndexType()}, {loc});
-      Value iv = body->getArgument(0);
-      SmallVector<int64_t> rowShape{1, shape.back()};
-      Value row = rewriter.create<pypto::SliceOp>(loc, pypto::TileType::get(elem, rowShape), input,
-          rewriter.getDenseI64ArrayAttr(rowShape), ValueRange{iv, zero}, DenseI64ArrayAttr{});
-      auto offsets = mapped(rewriter, op.getIndices());
-      offsets[axes.front()] = rewriter.create<arith::AddIOp>(loc, offsets[axes.front()], iv);
-      rewriter.create<pypto::StoreOp>(loc, row, mapped(rewriter, op.getSource()), offsets);
-      return success();
-    }
+    auto strided = emitProjectedStridedStore(rewriter, loc, op, destType, valueType, perm, input, shape, axes, elem);
+    if (failed(strided)) return failure();
+    if (*strided) return success();
     if (axes.size() < static_cast<size_t>(destType.getRank())) {
       SmallVector<int64_t> window(destType.getRank(), 1);
       for (auto [axis, extent] : llvm::zip(axes, shape)) window[axis] = extent;
-      input = rewriter.create<pypto::ReshapeOp>(loc, pypto::TileType::get(elem, window), input,
-                                                 ValueRange{}, ValueRange{});
+      input = createReshape(rewriter, loc, pypto::TileType::get(elem, window), input);
     }
     rewriter.create<pypto::StoreOp>(loc, input, mapped(rewriter, op.getSource()), mapped(rewriter, op.getIndices()));
     return success();
@@ -2093,7 +2306,7 @@ class ReductionPattern : public OpConversionPattern<ReductionOp> {
       shape.pop_back();
       if (shape.size() > 1) {
         auto viewType = pypto::TileType::get(rewriter.getContext(), elem, shape);
-        input = rewriter.create<pypto::ReshapeOp>(loc, viewType, input, ValueRange(), ValueRange());
+        input = createReshape(rewriter, loc, viewType, input);
       }
     }
 
@@ -2242,9 +2455,9 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
       vecFlatValid.push_back(constant(1));
     }
   }
-  Value vecFlat = rewriter.create<pypto::ReshapeOp>(
-    loc, pyptoExtentType(pyptoType(shapedResult.clone(vecFlatShape)), ValueRange(vecFlatExtents)),
-    mapped(rewriter, vec), mapped(rewriter, ValueRange(vecFlatExtents)), mapped(rewriter, ValueRange(vecFlatValid)));
+  Value vecFlat = createReshape(rewriter, loc, pyptoExtentType(pyptoType(shapedResult.clone(vecFlatShape)),
+                                ValueRange(vecFlatExtents)), mapped(rewriter, vec), mapped(rewriter,
+                                ValueRange(vecFlatExtents)), mapped(rewriter, ValueRange(vecFlatValid)));
 
   bool dynamicCols = ShapedType::isDynamic(destShape.back());
   int64_t carrierCols = dynamicCols ? 0 : destShape.back();
@@ -2271,16 +2484,13 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
   SmallVector<Value> resultExtents;
   SmallVector<Value> resultValid;
   if (!dynamicRows && !dynamicCols) {
-    return rewriter.create<pypto::ReshapeOp>(loc, pyptoType(shapedResult.clone(destShape)), expanded,
-                                            ValueRange{}, ValueRange{});
+    return createReshape(rewriter, loc, pyptoType(shapedResult.clone(destShape)), expanded);
   }
   appendRowExpandResultExtents(destShape, destBounds, dynamicCols, carrierCols, rank, loc, resultExtents, resultValid,
                                rewriter);
-  return rewriter
-    .create<pypto::ReshapeOp>(loc, pyptoExtentType(pyptoType(shapedResult.clone(destShape)), ValueRange(resultExtents)),
-                              expanded, mapped(rewriter, ValueRange(resultExtents)),
-                              mapped(rewriter, ValueRange(resultValid)))
-    .getResult();
+  return createReshape(rewriter, loc, pyptoExtentType(pyptoType(shapedResult.clone(destShape)),
+                       ValueRange(resultExtents)), expanded, mapped(rewriter, ValueRange(resultExtents)),
+                       mapped(rewriter, ValueRange(resultValid)));
 }
 
 /// Lifts one dropped axis of a general lift. The expand family only
@@ -2499,7 +2709,7 @@ static Value restoreLiftedSingletonWindow(npuvector::BroadcastOp op, ShapedType 
       if (valid.empty()) {
         llvm::transform(resultType.getShape(), std::back_inserter(valid), constant);
       }
-      cur = rewriter.create<pypto::ReshapeOp>(loc, allocation, cur, bounds, mapped(rewriter, ValueRange(valid)));
+      cur = createReshape(rewriter, loc, allocation, cur, bounds, mapped(rewriter, ValueRange(valid)));
     }
   }
   return cur;
@@ -2539,12 +2749,9 @@ static LogicalResult materializeGeneralLift(npuvector::BroadcastOp op, ShapedTyp
   // A rank-zero source may already occupy a padded column. The first
   // row expand can consume that column directly.
   if (!singletonColumn) {
-    cur = rewriter.create<pypto::ReshapeOp>(
-      loc,
-      pyptoExtentType(pyptoType(shapedResult.clone(curShape)),
-                      curExtents.empty() ? ValueRange(curBounds) : ValueRange(curExtents)),
-      mapped(rewriter, op.getSource()), curExtents.empty() ? ValueRange(curBounds) : ValueRange(curExtents),
-      mapped(rewriter, ValueRange(curValid)));
+    ValueRange shape = curExtents.empty() ? ValueRange(curBounds) : ValueRange(curExtents);
+    cur = createReshape(rewriter, loc, pyptoExtentType(pyptoType(shapedResult.clone(curShape)), shape),
+                        mapped(rewriter, op.getSource()), shape, mapped(rewriter, ValueRange(curValid)));
   }
   std::string zero = isa<FloatType>(resultType.getElementType()) ? "0.0" : "0";
   // Lift one dropped axis at a time, tail first so every expand only
@@ -2622,9 +2829,8 @@ static Value createLiftedVectorView(npuvector::BroadcastOp op, Type type, ValueR
       }
     }
   }
-  return rewriter.create<pypto::ReshapeOp>(op.getLoc(), pyptoExtentType(type, extents),
-                                          mapped(rewriter, op.getSource()), mapped(rewriter, extents),
-                                          mapped(rewriter, ValueRange(valid)));
+  return createReshape(rewriter, op.getLoc(), pyptoExtentType(type, extents), mapped(rewriter, op.getSource()),
+                       mapped(rewriter, extents), mapped(rewriter, ValueRange(valid)));
 }
 
 /// The reshaped vector of a rank-1→rank-2 lift: [rows, 1] for a row
@@ -2716,7 +2922,7 @@ static Value expandSingletonToVector(Value source, Location loc, int64_t cols, b
     expanded = rewriter.create<pypto::SliceOp>(loc, rowType, expanded, rewriter.getDenseI64ArrayAttr({1, allocated}),
                                                ValueRange{zero, zero}, DenseI64ArrayAttr{});
   }
-  return rewriter.create<pypto::ReshapeOp>(loc, result, expanded, ValueRange{}, ValueRange{});
+  return createReshape(rewriter, loc, result, expanded);
 }
 
 // A norm that is also stored can acquire extra rows during alignment. Only
@@ -2779,10 +2985,8 @@ static Value expandOntoCarrier(Location loc, bool rowLift, Type extentType, Type
     // row count proof equates the two; the emitpy lowering renders the
     // re-view as a reshape+slice sandwich.
     if (!carrierValid.empty()) {
-      carrier =
-        rewriter
-          .create<pypto::ReshapeOp>(loc, extentType, carrier, mapped(rewriter, extents), mapped(rewriter, carrierValid))
-          .getResult();
+      carrier = createReshape(rewriter, loc, extentType, carrier, mapped(rewriter, extents),
+                              mapped(rewriter, carrierValid));
     }
     result = rewriter.create<pypto::RowExpandAddOp>(loc, resultTileType, carrier, vec).getResult();
   } else {
@@ -2796,10 +3000,8 @@ static Value expandOntoCarrier(Location loc, bool rowLift, Type extentType, Type
     // subview SSAs natively.
     result = rewriter.create<pypto::ColExpandAddOp>(loc, resultTileType, carrier, vec).getResult();
     if (!carrierValid.empty()) {
-      result =
-        rewriter
-          .create<pypto::ReshapeOp>(loc, extentType, result, mapped(rewriter, extents), mapped(rewriter, carrierValid))
-          .getResult();
+      result = createReshape(rewriter, loc, extentType, result, mapped(rewriter, extents),
+                             mapped(rewriter, carrierValid));
     }
   }
   return result;
@@ -2959,10 +3161,8 @@ class BroadcastPattern : public OpConversionPattern<BroadcastOp> {
       if (validExtents.empty()) {
         return full;
       }
-      return rewriter
-        .create<pypto::ReshapeOp>(loc, pyptoExtentType(convertedResult, *extents), full, ValueRange(*extents),
-                                  ValueRange(validExtents))
-        .getResult();
+      return createReshape(rewriter, loc, pyptoExtentType(convertedResult, *extents), full, ValueRange(*extents),
+                           ValueRange(validExtents));
     };
 
     auto constText = broadcastLiteralText(op.getSource());
@@ -2984,13 +3184,13 @@ class BroadcastPattern : public OpConversionPattern<BroadcastOp> {
         Type rowType = pyptoExtentType(convertedResult, rowExtents);
         Type singleton = pypto::TileType::get(rewriter.getContext(), element, {1, 1});
         if (scalar.getType() != singleton) {
-          scalar = rewriter.create<pypto::ReshapeOp>(loc, singleton, scalar, ValueRange{}, ValueRange{});
+          scalar = createReshape(rewriter, loc, singleton, scalar);
         }
         Value carrier = createTileFull(loc, rowType, rewriter.getStringAttr("0"), rowExtents, rewriter);
-        carrier = rewriter.create<pypto::ReshapeOp>(loc, rowType, carrier, rowExtents, rowValid);
+        carrier = createReshape(rewriter, loc, rowType, carrier, rowExtents, rowValid);
         Value expanded = rewriter.create<pypto::RowExpandAddOp>(loc, rowType, carrier, scalar);
-        rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, convertedResult, expanded,
-                                                       mapped(rewriter, ValueRange(*extents)), ValueRange{});
+        rewriter.replaceOp(op, createReshape(rewriter, op.getLoc(), convertedResult, expanded, mapped(rewriter,
+                                             ValueRange(*extents))));
         return success();
       }
       std::string zero = isa<FloatType>(scalar.getType()) ? "0.0" : "0";
@@ -3715,7 +3915,7 @@ class SelectPattern : public OpConversionPattern<SelectOp> {
       auto maskTile = cast<pypto::TileType>(mask.getType());
       if (tile.getShape() == ArrayRef<int64_t>({1, 1}) && maskTile.getShape() == ArrayRef<int64_t>({1})) {
         tile = pypto::TileType::get(rewriter.getContext(), tile.getElementType(), {1});
-        data = rewriter.create<pypto::ReshapeOp>(loc, tile, data, ValueRange{}, ValueRange{});
+        data = createReshape(rewriter, loc, tile, data);
       }
       if (scalarTrue) mask = invertMask(mask, loc, rewriter);
       Type result = tile;
@@ -3783,8 +3983,8 @@ class CollapseShapePattern : public OpConversionPattern<memref::CollapseShapeOp>
     }
     // This is a Tensor view, so its memref result remains until the
     // downstream pass emits the Tensor annotation.
-    rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, pyptoExtentType(op.getResult().getType(), ValueRange()),
-                                                  mapped(rewriter, op.getSrc()), ValueRange(), ValueRange());
+    rewriter.replaceOp(op, createReshape(rewriter, op.getLoc(), pyptoExtentType(op.getResult().getType(), ValueRange()),
+                                         mapped(rewriter, op.getSrc())));
     return success();
   }
 };
@@ -3803,8 +4003,8 @@ class ExpandShapePattern : public OpConversionPattern<memref::ExpandShapeOp> {
     }
     // Same materialization constraints as the collapse handling: the
     // replacement keeps the original result type.
-    rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, pyptoExtentType(op.getResult().getType(), ValueRange()),
-                                                  mapped(rewriter, op.getSrc()), ValueRange(), ValueRange());
+    rewriter.replaceOp(op, createReshape(rewriter, op.getLoc(), pyptoExtentType(op.getResult().getType(), ValueRange()),
+                                         mapped(rewriter, op.getSrc())));
     return success();
   }
 };
@@ -3872,8 +4072,8 @@ class ReshapePattern : public OpConversionPattern<memref::ReshapeOp> {
     }
     // Same materialization constraints as the collapse handling: the
     // replacement keeps the original result type.
-    rewriter.replaceOpWithNewOp<pypto::ReshapeOp>(op, pyptoExtentType(op.getResult().getType(), ValueRange()),
-                                                  mapped(rewriter, op.getSource()), ValueRange(), ValueRange());
+    rewriter.replaceOp(op, createReshape(rewriter, op.getLoc(), pyptoExtentType(op.getResult().getType(), ValueRange()),
+                                         mapped(rewriter, op.getSource())));
     return success();
   }
 };
@@ -4150,7 +4350,7 @@ class ExtractSlicePattern : public OpConversionPattern<npuvector::ExtractSliceOp
       SmallVector<Value> extents;
       std::transform(shape.begin(), shape.end(), std::back_inserter(extents),
                      [&](int64_t dim) { return rewriter.create<arith::ConstantIndexOp>(op.getLoc(), dim); });
-      slice = rewriter.create<pypto::ReshapeOp>(op.getLoc(), tileType, slice, extents, validExtents);
+      slice = createReshape(rewriter, op.getLoc(), tileType, slice, extents, validExtents);
     }
     rewriter.replaceOp(op, slice);
     return success();
@@ -4875,8 +5075,58 @@ static void insertPyptoImport(func::FuncOp funcOp) {
                                    /*import_all=*/nullptr);
 }
 
-/// Returns true for statically shaped types holding at most one element
-/// (0-D or size-1 tiles).
+// Singleton axes impose no constraint on a row-major view's stride.
+static bool hasStaticNoncontiguousLayout(MemRefType type) {
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (!type.hasStaticShape() || failed(getStridesAndOffset(type, strides, offset))) return false;
+  int64_t expected = 1;
+  for (int64_t axis = type.getRank() - 1; axis >= 0; --axis) {
+    if (type.getDimSize(axis) > 1 && !ShapedType::isDynamic(strides[axis]) && strides[axis] != expected) return true;
+    expected *= type.getDimSize(axis);
+  }
+  return false;
+}
+
+// Recover the original GM coordinates before a singleton collapse loses the
+// strides of its subview. Keep the slice itself as the transfer boundary so
+// partial reads retain their original padding and bounds.
+static void foldStridedCollapseReads(func::FuncOp func) {
+  SmallVector<memref::CollapseShapeOp> folds;
+  func.walk([&](memref::CollapseShapeOp op) { folds.push_back(op); });
+  for (auto fold : folds) {
+    auto type = fold.getSrcType();
+    if (!type.hasStaticShape() || !fold.getSrc().getDefiningOp<memref::SubViewOp>()) continue;
+    if (!hasStaticNoncontiguousLayout(type)) continue;
+
+    SmallVector<unsigned> retained;
+    for (const auto &group : fold.getReassociationIndices()) {
+      auto axes = llvm::make_filter_range(group, [&](int64_t axis) { return type.getDimSize(axis) != 1; });
+      if (std::distance(axes.begin(), axes.end()) > 1) break;
+      retained.push_back(axes.empty() ? group.front() : *axes.begin());
+    }
+    if (retained.size() != static_cast<size_t>(fold.getResultType().getRank())) continue;
+    for (Operation *user : llvm::to_vector(fold->getUsers())) {
+      auto read = dyn_cast<npuvector::TransferReadOp>(user);
+      if (!read || read.getSource() != fold.getResult()) continue;
+      OpBuilder builder(read);
+      auto rank = cast<ShapedType>(read.getVector().getType()).getRank();
+      if (rank > static_cast<int64_t>(retained.size())) continue;
+      auto map = read.getPermutationMap().value_or(
+          AffineMap::getMinorIdentityMap(retained.size(), rank, func.getContext()));
+      SmallVector<AffineExpr> dims;
+      std::transform(retained.begin(), retained.end(), std::back_inserter(dims),
+                     [&](unsigned axis) { return builder.getAffineDimExpr(axis); });
+      Value zero = builder.create<arith::ConstantIndexOp>(read.getLoc(), 0);
+      SmallVector<Value> indices(type.getRank(), zero);
+      for (auto [axis, index] : llvm::zip(retained, read.getIndices())) indices[axis] = index;
+      read.getIndicesMutable().assign(indices);
+      read.getSourceMutable().assign(fold.getSrc());
+      read.setPermutationMap(map.replaceDimsAndSymbols(dims, {}, type.getRank(), 0));
+    }
+    if (fold->use_empty()) fold.erase();
+  }
+}
 
 /// Undoes the size-1 shape folds (memref.collapse_shape) that the shape
 /// normalization inserts for scalar tensors: a 0-D buffer holds the same
@@ -5197,18 +5447,6 @@ static void liftScalarCmpSelects(func::FuncOp funcOp) {
   }
 }
 
-static Value addSliceOffset(OpBuilder &builder, Location loc, Value offset, Value windowOffset) {
-  auto windowCst = constIndexValue(windowOffset);
-  if (windowCst && *windowCst == 0) {
-    return offset;
-  }
-  auto offsetCst = constIndexValue(offset);
-  if (windowCst && offsetCst) {
-    return builder.create<arith::ConstantIndexOp>(loc, *offsetCst + *windowCst);
-  }
-  return builder.create<arith::AddIOp>(loc, builder.getIndexType(), offset, windowOffset);
-}
-
 /// One fold step: rewrites every `pypto.load`/`pypto.store` reading through
 /// `slice` to address the slice's base directly, with the window offsets
 /// added onto the memory op's own offsets. Returns whether anything changed.
@@ -5342,6 +5580,7 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
     // kernel rather than a plain function.
     funcOp->setAttr(kPyptoKernelAttr, UnitAttr::get(ctx));
 
+    foldStridedCollapseReads(funcOp);
     undoSizeOneShapeFolds(funcOp);
     localizePrivateTiles(funcOp);
 

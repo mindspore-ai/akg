@@ -1439,9 +1439,52 @@ class TransposeOpPattern : public OpConversionPattern<pypto::TransposeOp> {
   }
 };
 
-/// Rewrites `pypto.reinterpret_view` into
-/// `pl.reinterpret_view(src, dtype)`: a bit-level reinterpretation of the
-/// payload.
+class GatherMaskOpPattern : public OpConversionPattern<pypto::GatherMaskOp> {
+ public:
+  using OpConversionPattern<pypto::GatherMaskOp>::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(pypto::GatherMaskOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Type resultType = getTypeConverter()->convertType(op.getResult().getType());
+    if (!resultType) {
+      return rewriter.notifyMatchFailure(op, "result type has no emitpy counterpart");
+    }
+    auto pattern = op.getMaskPattern();
+    StringRef mask;
+    switch (pattern) {
+      case 1:
+        mask = "pl.tile.MaskPattern.P0101";
+        break;
+      case 2:
+        mask = "pl.tile.MaskPattern.P1010";
+        break;
+      case 3:
+        mask = "pl.tile.MaskPattern.P0001";
+        break;
+      case 4:
+        mask = "pl.tile.MaskPattern.P0010";
+        break;
+      case 5:
+        mask = "pl.tile.MaskPattern.P0100";
+        break;
+      case 6:
+        mask = "pl.tile.MaskPattern.P1000";
+        break;
+      case 7:
+        mask = "pl.tile.MaskPattern.P1111";
+        break;
+      default:
+        return rewriter.notifyMatchFailure(op, "unsupported gather mask pattern");
+    }
+    auto args = rewriter.getArrayAttr({rewriter.getIndexAttr(0), rewriter.getAttr<emitpy::OpaqueAttr>(mask)});
+    auto keywords = rewriter.getArrayAttr({rewriter.getStringAttr(""), rewriter.getStringAttr("")});
+    rewriter.replaceOpWithNewOp<emitpy::CallOpaqueOp>(op, resultType, "pl.tile.gather_mask",
+                                                      ValueRange{adaptor.getSource()}, args, keywords);
+    return success();
+  }
+};
+
+/// Reinterpret the payload bits without a numeric cast.
 class ReinterpretViewOpPattern : public OpConversionPattern<pypto::ReinterpretViewOp> {
  public:
   using OpConversionPattern<pypto::ReinterpretViewOp>::OpConversionPattern;
@@ -2003,7 +2046,8 @@ struct ConvertPyptoToEmitPyPass : impl::ConvertPyptoToEmitPyBase<ConvertPyptoToE
     populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(patterns, typeConverter);
     populateReturnOpTypeConversionPattern(patterns, typeConverter);
     patterns.add<ConstantOpPattern, TileFullOpPattern, FillPadExpandOpPattern, CreateTileOpPattern, SliceOpPattern,
-                 ReshapeOpPattern, TransposeOpPattern, ReinterpretViewOpPattern, CastOpPattern, CmpOpPattern,
+                 ReshapeOpPattern, TransposeOpPattern, GatherMaskOpPattern, ReinterpretViewOpPattern, CastOpPattern,
+                 CmpOpPattern,
                  ReductionOpPattern, ReadOpPattern, WriteOpPattern, LoadOpPattern, StoreOpPattern, MatmulOpPattern>(
       typeConverter, patterns.getContext());
     patterns.add<ScalarIfPattern, LocalAssignOpPattern, IndexConstantOpPattern, SpmdOpPattern,

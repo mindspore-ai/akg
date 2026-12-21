@@ -24,6 +24,7 @@ include "akg/Dialect/Pypto/IR/PyptoAttrs.td"
 include "mlir/IR/BuiltinAttributes.td"
 include "mlir/IR/BuiltinTypes.td"
 include "mlir/IR/OpBase.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
 
 //===----------------------------------------------------------------------===//
 // Pypto ops definitions.
@@ -174,7 +175,14 @@ def Pypto_SliceOp : Pypto_Op<"slice"> {
   let hasVerifier = 1;
 }
 
-def Pypto_ReshapeOp : Pypto_Op<"reshape", [AttrSizedOperandSegments]> {
+def Pypto_GatherMaskOp : Pypto_Op<"gather_mask"> {
+  let summary = "Gather columns selected by a mask pattern";
+  let arguments = (ins Pypto_TileType:$source, I64Attr:$maskPattern);
+  let results = (outs Pypto_TileType:$result);
+  let assemblyFormat = "$source $maskPattern attr-dict `:` type($source) `to` type($result)";
+}
+
+def Pypto_ReshapeOp : Pypto_Op<"reshape", [NoMemoryEffect, AttrSizedOperandSegments]> {
   let summary = "View a tile or tensor under a different shape";
   let description =
     [{
