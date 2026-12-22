@@ -1930,11 +1930,12 @@ void forEachBishengVectorNode(const NpuBandContext &ctx, Fn &&fn) {
   }
 }
 
+bool hasTranspose(const NpuBandContext &ctx) {
+  return !ctx.transposeInfos.empty() || llvm::any_of(ctx.axes, isTransposeAxis);
+}
+
 void mergeGenericStrideAlignUnits(NpuBandContext &ctx) {
-  if (!ctx.transposeInfos.empty() ||
-      llvm::any_of(ctx.axes, [](const AxisPtr &axis) { return isTransposeAxis(axis); })) {
-    return;
-  }
+  if (hasTranspose(ctx)) return;
   // Shared loop tiles follow the widest byte type; narrower buffers are padded by their own reserve/mark path.
   int64_t maxElementBits = 0;
   forEachBishengVectorNode(
@@ -2313,6 +2314,10 @@ static void collectUnitParallelLoops(const NpuBandContext &ctx, ArrayRef<unsigne
   }
 }
 
+bool canReusePeakCache(const NpuBandContext &ctx, bool hasOuterTiles) {
+  return !ctx.hasDynamicAxis && (ctx.ptoArch == PtoArch::Vector || (ctx.ptoArch == PtoArch::Register && hasOuterTiles));
+}
+
 PeakAnalysisResult computeVectorPeakReserve(const NpuBandContext &ctx, ArrayRef<int64_t> axisTiles,
                                             ArrayRef<unsigned> outerTiles = {}) {
   PeakAnalysisInput input;
@@ -2321,7 +2326,7 @@ PeakAnalysisResult computeVectorPeakReserve(const NpuBandContext &ctx, ArrayRef<
   input.singleAxisStaticLoop = useSingleAxisStaticLoop(ctx.func);
   input.ptoArch = ctx.ptoArch;
   input.vecUbLimitBytes = ctx.vecUbLimitBytes;
-  const bool reuse = ctx.ptoArch == PtoArch::Vector && !ctx.hasDynamicAxis;
+  const bool reuse = canReusePeakCache(ctx, !outerTiles.empty());
   input.planVecAllocations = reuse && (!outerTiles.empty() || (ctx.axes.size() == 1 && ctx.lastAxisIsReduction));
   if (input.planVecAllocations && !outerTiles.empty()) collectUnitParallelLoops(ctx, outerTiles, input);
   for (auto [idx, axis] : llvm::enumerate(ctx.axes)) {
@@ -2333,8 +2338,7 @@ PeakAnalysisResult computeVectorPeakReserve(const NpuBandContext &ctx, ArrayRef<
     tile = std::max<int64_t>(tile, 1);
     // Estimate the physical vector tile emitted by alignPlanTiles, including
     // padding beyond the logical extent. Transpose search aligns its own axes.
-    if (tile > 1 && ctx.transposeInfos.empty() &&
-        !llvm::any_of(ctx.axes, [](const AxisPtr &axis) { return isTransposeAxis(axis); })) {
+    if (tile > 1 && !hasTranspose(ctx)) {
       int64_t alignUnit = idx < ctx.axesAlignUnits.size() ? std::max<int64_t>(ctx.axesAlignUnits[idx], 1) : 1;
       tile = alignUpInt64(tile, alignUnit);
     }
@@ -2498,6 +2502,22 @@ bool fitsVectorUb(const NpuBandContext &ctx, ArrayRef<int64_t> axisTiles) {
   return computeVectorPeakReserveBytes(ctx, axisTiles) <= getVectorUbBytes(ctx);
 }
 
+template <typename Fits>
+int64_t findFittingAlignedTile(int64_t low, int64_t high, int64_t step, Fits fits) {
+  int64_t best = kInvalidTileSize;
+  while (low <= high) {
+    const int64_t cell = low + (high - low) / 2;
+    const int64_t width = cell * step;
+    if (fits(width)) {
+      best = width;
+      low = cell + 1;
+    } else {
+      high = cell - 1;
+    }
+  }
+  return best;
+}
+
 int64_t findMaxFittingTile(const NpuBandContext &ctx, SmallVectorImpl<int64_t> &axisTiles, size_t axisIdx,
                            int64_t upper) {
   int64_t alignUnit = axisIdx < ctx.axesAlignUnits.size() ? std::max<int64_t>(ctx.axesAlignUnits[axisIdx], 1) : 1;
@@ -2506,19 +2526,10 @@ int64_t findMaxFittingTile(const NpuBandContext &ctx, SmallVectorImpl<int64_t> &
   // which is intentional: BiSheng pads stride-aligned vector buffers to that logical
   // tile shape, so the schedule-side tile must preserve the same aligned extent.
   int64_t high = ceilDivInt64(safeUpper, alignUnit);
-  int64_t best = kInvalidTileSize;
-  int64_t low = 1;
-  while (low <= high) {
-    int64_t cell = (low + high) / 2;
-    int64_t mid = cell * alignUnit;
-    axisTiles[axisIdx] = mid;
-    if (fitsVectorUb(ctx, axisTiles)) {
-      best = mid;
-      low = cell + 1;
-    } else {
-      high = cell - 1;
-    }
-  }
+  const int64_t best = findFittingAlignedTile(1, high, alignUnit, [&](int64_t width) {
+    axisTiles[axisIdx] = width;
+    return fitsVectorUb(ctx, axisTiles);
+  });
   axisTiles[axisIdx] = std::max<int64_t>(best, 1);
   return best;
 }
@@ -3312,7 +3323,7 @@ SmallVector<bool, kSmallVectorSizeSix> collectReductionAxisMask(const NpuBandCon
 }
 
 size_t vectorRankLimit(const NpuBandContext &ctx) {
-  if (ctx.enablePto && ctx.transposeInfos.empty() && llvm::none_of(ctx.axes, isTransposeAxis)) {
+  if (ctx.enablePto && !hasTranspose(ctx)) {
     return std::min(ctx.axes.size(), kMaxPtoVectorRank);
   }
   return ctx.axes.size();
@@ -3990,8 +4001,7 @@ SmallVector<size_t, kSmallVectorSizeSix> collectParallelPrefixAxes(const NpuBand
 }
 
 bool isTransposeMultiVecPlan(const NpuBandContext &ctx, const BandTilePlan &plan) {
-  return plan.usesMultiVecScheme && (!ctx.transposeInfos.empty() ||
-                                     llvm::any_of(ctx.axes, [](const AxisPtr &axis) { return isTransposeAxis(axis); }));
+  return plan.usesMultiVecScheme && hasTranspose(ctx);
 }
 
 int64_t getPlanAxisAlignUnit(const NpuBandContext &ctx, const BandTilePlan &plan, size_t axisIdx) {
@@ -4333,11 +4343,13 @@ static unsigned saturateReductionTileValue(int64_t alignUnit, const AxisPtr axis
 // to 2D. Keep the physical column alignment when shrinking a vector tile.
 static int64_t getShrinkTileAlignment(const NpuBandContext &ctx, size_t axis) {
   int64_t step = std::max<int64_t>(1, ctx.axesAlignUnits[axis]);
-  if (!useSingleAxisStaticLoop(ctx.func)) return step;
+  const bool reg = ctx.ptoArch == PtoArch::Register;
+  if (!reg && !useSingleAxisStaticLoop(ctx.func)) return step;
   auto loop = dyn_cast_or_null<scf::ForOp>(ctx.axes[axis]->getLoopOperation());
   if (!loop) return step;
   loop.walk([&](memref::StoreOp store) {
-    if (store.getIndices().size() > 2 && store.getIndices().back() == loop.getInductionVar()) {
+    auto indices = store.getIndices();
+    if (!indices.empty() && (reg || indices.size() > 2) && indices.back() == loop.getInductionVar()) {
       step = std::lcm(step, akg::pto::allocationUnit(store.getValue().getType()));
     }
   });
@@ -4436,14 +4448,8 @@ static bool shrinkVectorTile(const NpuBandContext &ctx, BandTilePlan &plan, Muta
   return false;
 }
 
-// Physical full/tail sizes can change non-monotonically, so a failed tile
-// does not exclude larger widths. Inspect smaller aligned candidates in
-// descending order after the core dispatch and outer tiles are known.
-bool fitBandToVecUbLimit(const NpuBandContext &ctx, BandTilePlan &plan) {
-  if (ctx.ptoArch != PtoArch::Vector || ctx.hasDynamicAxis || plan.innerTiles.empty()) {
-    return true;
-  }
-  SmallVector<int64_t, kSmallVectorSizeSix> tiles(plan.innerTiles.size(), 1);
+std::optional<size_t> collectVectorTiles(const NpuBandContext &ctx, const BandTilePlan &plan,
+                                         llvm::MutableArrayRef<int64_t> tiles) {
   std::optional<size_t> vectorAxis;
   if (plan.usesMultiVecScheme) {
     for (auto [index, isVector] : llvm::enumerate(plan.multiVecAxisMask)) {
@@ -4455,6 +4461,22 @@ bool fitBandToVecUbLimit(const NpuBandContext &ctx, BandTilePlan &plan) {
   } else if ((vectorAxis = findDefaultVectorTargetAxis(ctx))) {
     tiles[*vectorAxis] = plan.innerTiles[*vectorAxis];
   }
+  return vectorAxis;
+}
+
+// Physical full/tail sizes can change non-monotonically, so a failed tile
+// does not exclude larger widths. Inspect smaller aligned candidates in
+// descending order after the core dispatch and outer tiles are known.
+bool fitBandToVecUbLimit(const NpuBandContext &ctx, BandTilePlan &plan) {
+  if (ctx.ptoArch == PtoArch::Unknown || ctx.hasDynamicAxis || plan.innerTiles.empty()) {
+    return true;
+  }
+  SmallVector<int64_t, kSmallVectorSizeSix> tiles(plan.innerTiles.size(), 1);
+  auto vectorAxis = collectVectorTiles(ctx, plan, tiles);
+  // Register targets use the physical model only for static single-axis vectors.
+  if (ctx.ptoArch == PtoArch::Register &&
+      (hasTranspose(ctx) || llvm::count_if(tiles, [](int64_t tile) { return tile > 1; }) != 1))
+    return true;
   if (!vectorAxis || fitsVecUbLimit(ctx, tiles, plan.outerTiles)) return true;
   if (!plan.dispatchAxis) {
     const bool limited = plan.preserveWholeBandTiles && useSingleAxisStaticLoop(ctx.func);
@@ -4553,7 +4575,69 @@ static void applyFallbackAxisTiling(const FallbackAxisTilingParams &params, size
     computeFallbackTileSizes(axis, params.tileSizes, params.innerTileSize, params.blockNumber, params.isFullTileAxis);
   applyTileConfigsToAxis(axis, usedTileSizes, maxLevelToTile);
 }
+
+int64_t fallbackAxisAlignment(scf::ForOp loop, bool enablePto) {
+  auto accessUnit = [&](Type type) {
+    return enablePto ? akg::pto::allocationUnit(type)
+                     : getBishengStrideAlignTargetForBits(akg::getElementBitWidth(type));
+  };
+  int64_t step = 1;
+  loop.walk([&](Operation *op) {
+    if (auto load = dyn_cast<memref::LoadOp>(op)) step = std::lcm(step, accessUnit(load.getType()));
+    if (auto store = dyn_cast<memref::StoreOp>(op)) step = std::lcm(step, accessUnit(store.getValue().getType()));
+    if (enablePto && op->hasAttr(kReductionAxesStr) && op->getNumResults())
+      step = std::lcm(step, akg::pto::localTileAlignment(op->getResult(0).getType()));
+  });
+  return step;
+}
 }  // namespace
+
+// Independent bands share a cap but retain their own logical extent and tail.
+FailureOr<int64_t> getMaxSingleAxisVectorLength(func::FuncOp func, ArrayRef<std::pair<scf::ForOp, int64_t>> axes,
+                                                ArrayRef<std::pair<scf::ForOp, int64_t>> fixedAxes, bool enablePto) {
+  auto arch = func->getAttrOfType<StringAttr>("arch");
+  auto *config = arch ? akg::findHardwareConfig(arch.getValue().str()) : nullptr;
+  if (!config || axes.empty()) return INT64_MAX;
+  PeakAnalysisInput input;
+  input.func = func;
+  input.vecUbLimitBytes = config->ub;
+  input.separateLoopScopes = !enablePto;
+  if (enablePto) {
+    input.enablePto = true;
+    input.planVecAllocations = true;
+    input.enableMultibuffer = false;
+    input.ptoArch = config->isRegBasedArch ? PtoArch::Register : PtoArch::Vector;
+    input.vecUbLimitBytes = config->vecUbLimitBytes;
+  }
+  int64_t upper = 1, step = 1;
+  func.walk([&](scf::ForOp loop) { setTileUpperBoundForLoop(input, loop, 1); });
+  for (auto [loop, extent] : fixedAxes) {
+    setTileUpperBoundForLoop(input, loop, extent);
+    input.isWholeTiledLoop[loop] = true;
+  }
+  for (auto [loop, extent] : axes) {
+    int64_t trips;
+    if (!getStaticTripCount(loop, trips) || trips != extent) return INT64_MAX;
+    upper = std::max(upper, extent);
+    step = std::lcm(step, fallbackAxisAlignment(loop, enablePto));
+  }
+  auto fits = [&](int64_t width) {
+    for (auto [loop, extent] : axes) {
+      setTileUpperBoundForLoop(input, loop, std::min(extent, width));
+      input.isWholeTiledLoop[loop] = width >= extent;
+    }
+    PeakAnalysisResult peak;
+    estimatePeakForTiling(input, peak);
+    return peak.valid && peak.PeakBits <= input.vecUbLimitBytes * kBitsPerByte;
+  };
+  // Preserve a fitting full extent. With non-monotonic tail costs, accept any verified fit.
+  if (fits(upper)) return upper;
+  const int64_t low = step == 1 ? 2 : 1;
+  const int64_t high = std::min(upper - 1, input.vecUbLimitBytes) / step;
+  const int64_t best = findFittingAlignedTile(low, high, step, fits);
+  if (best == kInvalidTileSize) return failure();
+  return best;
+}
 
 SmallVector<AxisPtr> NpuDefaultTileStrategy::collectAxes(const NpuModelGraphPtr npuGraph) {
   SmallVector<AxisPtr> axes;

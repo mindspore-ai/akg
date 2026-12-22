@@ -35,6 +35,7 @@ struct PeakAnalysisInput {
   bool planVecAllocations = false;
   int64_t vecUbLimitBytes = 0;
   bool enableMultibuffer = true;
+  bool separateLoopScopes = false;
   bool alignBufferSizeTo256Bits = true;
 };
 

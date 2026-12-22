@@ -4935,6 +4935,29 @@ LogicalResult applyTilingFromTilingFunc(func::FuncOp originalKernel, OpBuilder &
     return failure();
   }
   if (shouldReturnEarly) {
+    if (!isStaticShape) return success();
+    // Serial reduction_y inherits the width of its selected vector ancestor.
+    SmallVector<std::pair<scf::ForOp, int64_t>> axes, fixedAxes;
+    SmallVector<StringRef> attrs;
+    originalKernel.walk<WalkOrder::PreOrder>([&](scf::ForOp loop) {
+      for (auto name : {kVectorAttr, kReductionXLoopAttr, kReductionAllLoopAttr}) {
+        if (auto width = loop->getAttrOfType<IntegerAttr>(name)) {
+          // A nested vector has its own shape. Keep it whole while fitting its vector ancestor.
+          if (llvm::any_of(axes, [&](auto axis) { return axis.first->isProperAncestor(loop); })) {
+            fixedAxes.emplace_back(loop, width.getInt());
+          } else {
+            axes.emplace_back(loop, width.getInt());
+            attrs.push_back(name);
+          }
+          break;
+        }
+      }
+    });
+    auto limit = getMaxSingleAxisVectorLength(originalKernel, axes, fixedAxes, enablePto);
+    if (failed(limit)) return originalKernel.emitError("no aligned fallback vector width fits UB");
+    for (auto [axis, name] : llvm::zip(axes, attrs)) {
+      if (axis.second > *limit) axis.first->setAttr(name, builder.getI64IntegerAttr(*limit));
+    }
     return success();
   }
 

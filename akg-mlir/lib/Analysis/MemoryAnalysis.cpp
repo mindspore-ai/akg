@@ -130,6 +130,7 @@ struct VecAllocation {
   AllocationId id{-1, false};
   unsigned stage = 0;  // 0 is shared, 1 and 2 are task-local instances.
   int64_t bitsPerColumn = 0;
+  bool exclusive = false;
 };
 
 struct VecAllocationPlan {
@@ -154,6 +155,7 @@ struct OpRecord {
   SmallVector<int64_t, 1> expandedInputs;
   unsigned ptoXorTempTiles = 0;
   bool selectLiteralTile = false;
+  bool scalarSelectScratch = false;
   bool isVirtualOp = false;
   llvm::SmallVector<int64_t> VirtualopIndexes;
   int64_t opType = -1;
@@ -715,6 +717,7 @@ class MemoryPeakEstimator {
   VecAllocationPlan allocationPlan_;
   using BroadcastKey = std::tuple<Block *, int64_t, int64_t, int64_t>;
   llvm::DenseMap<BroadcastKey, size_t> broadcastExpansions_;
+  bool hasHoistedLiteral_ = false;
   bool mixedBroadcastUnits_ = false;
   llvm::DenseMap<Operation *, int64_t> hoistedCounts_;
   llvm::DenseMap<std::pair<Type, int64_t>, size_t> sumSeeds_;
@@ -769,6 +772,7 @@ class MemoryPeakEstimator {
   void initPerOpForForOp_(scf::ForOp forOp);
   void initPerOpForIfOp_(scf::IfOp ifOp);
   void resolveLiteralInputs(OpRecord &rec, Operation *op, llvm::MutableArrayRef<int64_t> orderedInputBuffers);
+  int64_t lookupOrRegisterEquivalentOp(Operation *op, ArrayRef<int64_t> inputs);
   void initPerOpForGenericOp_(Operation *op);
   void initReduceOps_(int64_t recIndex, int64_t bufferIndex, Operation *op);
   void InferOutputBufferShape_(BufferInfo &outputBufferInfo, Operation *op, OpRecord &rec,
@@ -825,6 +829,7 @@ class MemoryPeakEstimator {
   void computeBufferLifetimes(int64_t lastOpTime);
   void recordRowReductionBuffers(const OpRecord &rec, scf::ForOp loop);
   void recordReductionSeed(scf::ForOp loop, BlockArgument arg, const BufferInfo &info, int64_t entry);
+  void recordHoistedLiteral(ArrayRef<const OpRecord *> uses, BufferInfo &info);
   void invalidateFullyInlinedBrcCstBuffers_();
 
   int64_t scaledBufferBitsForStoreBroadcastChain_(const BufferInfo &info) const;
@@ -2306,7 +2311,12 @@ void MemoryPeakEstimator::setMaterializationScope(EquivalentOpKey &key, Operatio
 EquivalentOpKey MemoryPeakEstimator::buildEquivalentOpKeyFromRecord_(Operation *op, Operation *enclosingFor,
                                                                      ArrayRef<int64_t> orderedInputBufferIndexes) {
   EquivalentOpKey key;
-  if (input_.planVecAllocations) setMaterializationScope(key, op, dyn_cast_or_null<scf::ForOp>(enclosingFor));
+  if (input_.planVecAllocations) {
+    setMaterializationScope(key, op, dyn_cast_or_null<scf::ForOp>(enclosingFor));
+  } else if (input_.separateLoopScopes) {
+    // Unfused vector loops reload their inputs even when their index expressions match.
+    key.enclosingFor = enclosingFor;
+  }
   key.opType = OpTypeCode(op);
   key.opName = op->getName().getStringRef();
 
@@ -2673,9 +2683,19 @@ void MemoryPeakEstimator::resolveLiteralInputs(OpRecord &rec, Operation *op,
   }
 }
 
-void MemoryPeakEstimator::initPerOpForGenericOp_(Operation *op) {
-  Operation *enclosingFor = innermostEnclosingScfFor(op);
+int64_t MemoryPeakEstimator::lookupOrRegisterEquivalentOp(Operation *op, ArrayRef<int64_t> inputs) {
+  Operation *loop = innermostEnclosingScfFor(op);
+  if (!loop || op->hasAttr(kReductionAxesStr)) return -1;
+  auto key = buildEquivalentOpKeyFromRecord_(op, loop, inputs);
+  if (auto existing = findEquivalentOpBufferIndex(equivalentOpBufferMap_, key)) return *existing;
+  if (op->getNumResults() <= 1) {
+    const int64_t index = op->getNumResults() ? static_cast<int64_t>(bufferInfoList_.size()) : -1;
+    equivalentOpBufferMap_.emplace_back(std::move(key), index);
+  }
+  return -1;
+}
 
+void MemoryPeakEstimator::initPerOpForGenericOp_(Operation *op) {
   OpRecord &rec = createBaseOpRecord_(op);
 
   llvm::SmallVector<int64_t, kSmallVectorSizeFour> orderedInputBuffers;
@@ -2695,29 +2715,11 @@ void MemoryPeakEstimator::initPerOpForGenericOp_(Operation *op) {
     }
   }
 
-  if (op->getNumResults() == 0) {
-    if (enclosingFor && !op->hasAttr(kReductionAxesStr)) {
-      auto key = buildEquivalentOpKeyFromRecord_(op, enclosingFor, orderedInputBuffers);
-      if (!findEquivalentOpBufferIndex(equivalentOpBufferMap_, key))
-        equivalentOpBufferMap_.emplace_back(std::move(key), -1);
-    }
-    return;
-  }
+  if (hasLiteral && op->getNumResults()) resolveLiteralInputs(rec, op, orderedInputBuffers);
+  int64_t valIndex = lookupOrRegisterEquivalentOp(op, orderedInputBuffers);
+  if (!op->getNumResults()) return;
 
-  Value output = op->getResults()[0];
-  if (hasLiteral) resolveLiteralInputs(rec, op, orderedInputBuffers);
-
-  int64_t valIndex = -1;
-  if (enclosingFor && !op->hasAttr(kReductionAxesStr)) {
-    EquivalentOpKey key = buildEquivalentOpKeyFromRecord_(op, enclosingFor, orderedInputBuffers);
-    auto existing = findEquivalentOpBufferIndex(equivalentOpBufferMap_, key);
-    if (existing) {
-      valIndex = *existing;
-    } else if (op->getNumResults() == 1) {
-      equivalentOpBufferMap_.emplace_back(std::move(key), bufferInfoList_.size());
-    }
-  }
-
+  Value output = op->getResult(0);
   if (valIndex < 0) {
     valIndex = static_cast<int64_t>(bufferInfoList_.size());
     bufferInfoList_.push_back(BufferInfo{});
@@ -2742,6 +2744,12 @@ void MemoryPeakEstimator::initPerOpForGenericOp_(Operation *op) {
   rec.outputBufferIndex = valIndex;
 
   if (!op->hasAttr(kReductionAxesStr)) {
+    return;
+  }
+  // A serial Y loop carries its ancestor's vector without a horizontal reduction.
+  auto loop = op->getParentOfType<scf::ForOp>();
+  if (input_.planVecAllocations && loop && loop->hasAttr(kReductionYLoopAttr) &&
+      !input_.tileUpperBoundPerLoop.count(loop) && !bufferInfoList_[valIndex].dimLoopIndices.empty()) {
     return;
   }
 
@@ -3309,8 +3317,10 @@ void MemoryPeakEstimator::modelSelectBuffer(OpRecord &opRecord, arith::SelectOp 
     if (input_.ptoArch != PtoArch::Unknown && isPromotedScalarSelect(selectOp, output)) {
       // The Vec planner places the TSEL literal at its use once main/tail sizes are known.
       opRecord.selectLiteralTile = input_.ptoArch == PtoArch::Vector;
-      if (input_.ptoArch == PtoArch::Register && needsTrueLiteralTile(selectOp))
-        opRecord.extraBufferSizes.push_back(output.totalBufferSize);
+      if (input_.ptoArch == PtoArch::Register) {
+        opRecord.scalarSelectScratch = !needsTrueLiteralTile(selectOp);
+        if (!opRecord.scalarSelectScratch) opRecord.extraBufferSizes.push_back(output.totalBufferSize);
+      }
       opRecord.extraBufferSizes.push_back((opRecord.selectLiteralTile ? 2 : 1) * kVectorBlockSizeBit);
       return;
     }
@@ -3554,7 +3564,8 @@ static bool mergePtoDimAlignment(const BufferInfo &src, BufferInfo &dst) {
 static bool isAllocationPreservingOp(Operation *op) {
   return isa<arith::AddFOp, arith::AddIOp, arith::SubFOp, arith::SubIOp, arith::MulFOp, arith::MulIOp, arith::DivFOp,
              arith::DivSIOp, arith::DivUIOp, arith::MaximumFOp, arith::MinimumFOp, arith::MaxNumFOp, arith::MinNumFOp,
-             arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp, arith::MinUIOp, arith::NegFOp, arith::ExtFOp,
+             arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp, arith::MinUIOp, arith::AndIOp, arith::OrIOp,
+             arith::ShLIOp, arith::ShRSIOp, arith::ShRUIOp, arith::NegFOp, arith::ExtFOp,
              arith::TruncFOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp, arith::SIToFPOp, arith::UIToFPOp,
              arith::FPToSIOp, arith::FPToUIOp, arith::SelectOp, arith::CmpFOp, arith::CmpIOp, math::AbsFOp, math::ExpOp,
              math::LogOp, math::SqrtOp, math::RsqrtOp, math::SinOp, math::CosOp, math::RoundOp, math::FloorOp,
@@ -3679,6 +3690,29 @@ static bool isSingletonBroadcast(const BufferInfo &source, ArrayRef<int64_t> axe
          axes.front() > 0 && axes.front() <= static_cast<int64_t>(numLoops);
 }
 
+// Mirror PyptoAlignShape::canKeepSingleRow for a statically singleton coefficient.
+// Only the coefficient column needs storage rows beyond its one valid row.
+static bool isSingleRowCoefficient(Value source) {
+  SmallVector<Value> pending{source};
+  llvm::SmallPtrSet<Operation *, 8> seen;
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    auto *op = value.getDefiningOp();
+    if (!op) return false;
+    if (!seen.insert(op).second || isa<memref::LoadOp, arith::ConstantOp>(op)) continue;
+    if (!isAllocationPreservingOp(op) || op->hasAttr(kReductionAxesStr)) return false;
+    llvm::append_range(pending, op->getOperands());
+  }
+  return true;
+}
+
+static Block *broadcastScope(scf::ForOp loop, scf::ForOp hoist, const LoopTileBounds &tile, bool peeled) {
+  if (hoist) return hoist->getBlock();
+  // A single full iteration of a peeled reduction is folded into its parent.
+  const bool folded = tile.mainIterations == 1 && loop.getNumRegionIterArgs() != 0;
+  return peeled || folded ? loop->getBlock() : loop.getBody();
+}
+
 bool MemoryPeakEstimator::recordSingletonBroadcastBuffers(OpRecord &consumer, int64_t sourceIndex,
                                                           ArrayRef<int64_t> axes,
                                                           llvm::DenseMap<Value, int64_t> &alignments) {
@@ -3695,8 +3729,10 @@ bool MemoryPeakEstimator::recordSingletonBroadcastBuffers(OpRecord &consumer, in
   if (input_.planVecAllocations && consumer.outputBufferIndex >= 0) {
     unit = alignedColumnUnit(bufferInfoList_[consumer.outputBufferIndex], unit);
   }
+  const bool singleRow = input_.planVecAllocations && isSingleRowCoefficient(source.originalValue);
+  auto expandedRows = [&](int64_t columns) { return singleRow && columns > 1 ? int64_t{1} : rows; };
   auto expandedBits = [&](int64_t columns) {
-    return totalBitsFromShape({rows, ceilFactor(columns, unit)}, source.elementType, false);
+    return totalBitsFromShape({expandedRows(columns), ceilFactor(columns, unit)}, source.elementType, false);
   };
   if (!input_.planVecAllocations) {
     consumer.extraBufferSizes.push_back(expandedBits(width));
@@ -3712,13 +3748,11 @@ bool MemoryPeakEstimator::recordSingletonBroadcastBuffers(OpRecord &consumer, in
     const int64_t valid = peeled ? tail : width;
     if (!valid) continue;
     const auto bits = expandedBits(valid);
-    // The single full iteration of a peeled reduction is folded into its parent.
-    bool folded = tile.mainIterations == 1 && loop.getNumRegionIterArgs() != 0;
-    Block *scope = hoist ? hoist->getBlock() : (peeled || folded) ? loop->getBlock() : loop.getBody();
+    Block *scope = broadcastScope(loop, hoist, tile, peeled);
     AllocationTime use =
       peeled ? AllocationTime{loopExitTime(loop), -1, consumer.opTimeIndex, 0} : allocationTime(consumer.opTimeIndex);
     recordExpansion({scope, sourceIndex, valid, bits}, use, hoist,
-                    peeled ? 0 : totalBitsFromShape({rows}, source.elementType, false));
+                    peeled ? 0 : totalBitsFromShape({expandedRows(valid)}, source.elementType, false));
   }
   return true;
 }
@@ -3977,6 +4011,49 @@ bool MemoryPeakEstimator::hasMismatchedInputDims(Operation *op, bool transpose) 
   return (!transpose || left.size() == right.size()) && left != right;
 }
 
+void MemoryPeakEstimator::recordHoistedLiteral(ArrayRef<const OpRecord *> uses, BufferInfo &info) {
+  struct Tail {
+    int64_t bits = 0;
+    int64_t firstExit = INT64_MAX;
+    int64_t lastExit = 0;
+    bool needsSlice = false;
+  };
+  // Sibling loops can share a splat, including its peeled copy when the valid shapes match.
+  llvm::DenseMap<std::pair<Block *, int64_t>, Tail> tails;
+  int64_t mainBits = 0, lastMainUse = 0;
+  for (const auto *rec : uses) {
+    auto hoist = broadcastHoistLoop(rec->sourceOp->getParentOfType<scf::ForOp>(), info.originalValue);
+    if (!hoist || !retainsLoop(hoist)) continue;
+    hasHoistedLiteral_ = true;
+    info.allocTime = std::min(info.allocTime, loopEntries_.lookup(hoist));
+    auto &main = allocationPlan_.root({info.Index, false});
+    main.lastUse = std::max(main.lastUse, allocationTime(loopExitTime(hoist)));
+    lastMainUse = std::max(lastMainUse, rec->opTimeIndex);
+    if (info.dimLoopIndices.size() != 1 || rec->outputBufferIndex < 0) continue;
+    auto axis = findEnclosingAxisLoop(rec->sourceOp, info.dimLoopIndices.front());
+    if (!axis) continue;
+    const auto &output = bufferInfoList_[rec->outputBufferIndex];
+    const int64_t unit = alignedColumnUnit(output, bufferAllocationUnit(info));
+    auto bits = [&](int64_t width) { return totalBitsFromShape({ceilFactor(width, unit)}, info.elementType, false); };
+    const auto tile = getLoopTile(axis);
+    mainBits = std::max(mainBits, bits(tile.width));
+    if (!tile.tail) continue;
+    auto &tail = tails[{hoist->getBlock(), tile.tail}];
+    tail.bits = std::max(tail.bits, bits(tile.tail));
+    tail.firstExit = std::min(tail.firstExit, loopExitTime(axis));
+    tail.lastExit = std::max(tail.lastExit, loopExitTime(hoist));
+    tail.needsSlice |= tile.width % unit != 0 || tile.tail % unit != 0;
+  }
+  if (mainBits) info.totalBufferSize = mainBits;
+  for (const auto &entry : tails) {
+    const auto &tail = entry.second;
+    // Even aligned splats overlap if a later main loop reads the original after peeling.
+    if (!tail.needsSlice && tail.firstExit >= lastMainUse) continue;
+    auto start = tail.needsSlice ? allocationTime(info.allocTime) : AllocationTime{tail.firstExit, -1, 0, 0};
+    allocationPlan_.buffers.push_back({tail.bits, start, allocationTime(tail.lastExit)});
+  }
+}
+
 void MemoryPeakEstimator::invalidateFullyInlinedBrcCstBuffers_() {
   for (const auto &[key, brcCstBufIdx] : brcCstBufferMap_) {
     (void)key;
@@ -3986,6 +4063,7 @@ void MemoryPeakEstimator::invalidateFullyInlinedBrcCstBuffers_() {
 
     bool hasUsage = false;
     bool allUsagesInlineBroadcast = true;
+    SmallVector<const OpRecord *, 2> uses;
     for (const OpRecord &rec : perOpList_) {
       if (rec.isVirtualOp || !rec.sourceOp) {
         continue;
@@ -3996,24 +4074,21 @@ void MemoryPeakEstimator::invalidateFullyInlinedBrcCstBuffers_() {
         continue;
       }
       hasUsage = true;
-      // Integer min/max still consume a tile when select folds the same literal.
+      // A scalar use does not fold a tile needed by another consumer.
       if (input_.planVecAllocations &&
-          isa<arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp, arith::MinUIOp>(rec.sourceOp)) {
-        auto &info = bufferInfoList_[brcCstBufIdx];
-        auto loop = broadcastHoistLoop(rec.sourceOp->getParentOfType<scf::ForOp>(), info.originalValue);
-        if (loop && retainsLoop(loop)) {
-          info.allocTime = loopEntries_.lookup(loop);
-          allocationPlan_.root({brcCstBufIdx, false}).lastUse = allocationTime(loopExitTime(loop));
-        }
+          isa<arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp, arith::MinUIOp, arith::AndIOp, arith::OrIOp>(
+            rec.sourceOp)) {
+        uses.push_back(&rec);
         allUsagesInlineBroadcast = false;
-        break;
+        continue;
       }
       if (!isKillBrcCst(*this, rec.sourceOp, rec, brcCstBufIdx, bufferInfoList_)) {
         allUsagesInlineBroadcast = false;
-        break;
+        if (!input_.planVecAllocations) break;
       }
     }
 
+    if (!uses.empty()) recordHoistedLiteral(uses, bufferInfoList_[brcCstBufIdx]);
     if (hasUsage && allUsagesInlineBroadcast) {
       bufferInfoList_[static_cast<size_t>(brcCstBufIdx)].isValid = false;
     }
@@ -4147,7 +4222,7 @@ void MemoryPeakEstimator::analyzeInterOpInplace() {
 }
 
 static bool canShareAllocation(const VecAllocation &a, const VecAllocation &b) {
-  if (a.stage && b.stage && a.stage != b.stage) return false;
+  if (a.exclusive || b.exclusive || (a.stage && b.stage && a.stage != b.stage)) return false;
   return (a.lastUse <= b.definition || b.lastUse <= a.definition) && !llvm::is_contained(a.forbiddenAliases, b.id) &&
          !llvm::is_contained(b.forbiddenAliases, a.id);
 }
@@ -4360,10 +4435,10 @@ void MemoryPeakEstimator::recordAllocationConstraints(const OpRecord &rec,
     return;
   }
   Value operand;
-  if (rec.selectLiteralTile) {
+  if (auto select = dyn_cast<arith::SelectOp>(op)) {
     if (rec.opTimeIndex < 0) return;
-    operand = cast<arith::SelectOp>(op).getCondition();
-    recordScalarSelectBuffers(rec);
+    operand = select.getCondition();
+    if (rec.selectLiteralTile) recordScalarSelectBuffers(rec);
   } else {
     operand = nonAliasingOperand(op);
   }
@@ -4380,7 +4455,24 @@ void MemoryPeakEstimator::recordOpScratch(const OpRecord &rec) {
     return;
   }
   ArrayRef<int64_t> scratch = rec.extraBufferSizes;
-  if (rec.opType != kOpTypeMemRefStore && !rec.expandedInputs.empty()) {
+  // PyPTO marks tile.sels tmp as written even on Register. A workspace in
+  // a retained loop cannot alias another allocation, including its peeled copy.
+  if (rec.scalarSelectScratch) {
+    // Only expansion of the data branch replaces its inline broadcast, never the mask.
+    auto select = cast<arith::SelectOp>(rec.sourceOp);
+    Value data = isConstantSsaValue(select.getTrueValue()) ? select.getFalseValue() : select.getTrueValue();
+    if (findInputBuffer(data, rec.expandedInputs, bufferInfoList_) >= 0) scratch = scratch.take_back(1);
+    const auto &output = bufferInfoList_[rec.outputBufferIndex];
+    auto axis = positiveDimLoopIndicesPrefix(output.dimLoopIndices).front();
+    auto loop = findEnclosingAxisLoop(rec.sourceOp, axis);
+    if (loop && retainsLoop(loop)) {
+      const auto tile = getLoopTile(loop);
+      VecAllocation tmp{kVectorBlockSizeBit, allocationTime(time), allocationTime(time)};
+      tmp.exclusive = true;
+      allocationPlan_.buffers.append(tile.tail ? 2 : 1, tmp);
+      scratch = scratch.drop_back();
+    }
+  } else if (rec.opType != kOpTypeMemRefStore && !rec.expandedInputs.empty()) {
     // The physical zero and expanded tile below replace the inline-HIVM
     // broadcast scratch that was attached to this arithmetic consumer.
     scratch = scratch.take_back(rec.ptoXorTempTiles);
@@ -4573,9 +4665,11 @@ void MemoryPeakEstimator::run(PeakAnalysisResult &out, PeakAnalysisCache *cache)
   }
   invalidateFullyInlinedBrcCstBuffers_();
   computeBufferLifetimes(lastTime);
-  out.hasVecAllocations = input_.taskPipelineRoot || !rowReductions_.empty() || !broadcastExpansions_.empty();
+  out.hasVecAllocations =
+    hasHoistedLiteral_ || input_.taskPipelineRoot || !rowReductions_.empty() || !broadcastExpansions_.empty();
   if (input_.planVecAllocations && !out.hasVecAllocations) {
-    out.hasVecAllocations = llvm::any_of(perOpList_, [](const OpRecord &rec) { return rec.selectLiteralTile; });
+    out.hasVecAllocations =
+      llvm::any_of(perOpList_, [](const OpRecord &rec) { return rec.selectLiteralTile || rec.scalarSelectScratch; });
   }
   if (out.hasVecAllocations) {
     out.PeakBits = planVecAllocations(out);

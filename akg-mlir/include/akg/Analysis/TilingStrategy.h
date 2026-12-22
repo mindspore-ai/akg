@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <vector>
 #include <utility>
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "akg/Analysis/Axis.h"
 #include "akg/Analysis/Config.h"
 #include "akg/Analysis/Model.h"
@@ -211,6 +212,9 @@ class VectorizationStrategy : public TilingStrategy {
   static constexpr int64_t kUBAlignSizeInBytes = 32;  // 32-byte alignment
   static constexpr int64_t kNumBitsInByte = 8;
 };
+
+FailureOr<int64_t> getMaxSingleAxisVectorLength(func::FuncOp func, ArrayRef<std::pair<scf::ForOp, int64_t>> axes,
+                                                ArrayRef<std::pair<scf::ForOp, int64_t>> fixedAxes, bool enablePto);
 
 class NpuDefaultTileStrategy : public TilingStrategy {
  public:
