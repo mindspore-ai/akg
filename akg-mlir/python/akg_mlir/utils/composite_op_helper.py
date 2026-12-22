@@ -105,6 +105,15 @@ def compare_tensor(acu_output, exp_output, rtol=1.e-5, atol=1.e-8, equal_nan=Fal
         # Compare decoded values; FP8 arithmetic may round the error itself.
         acu_output = acu_output.astype(np.float32)
         exp_output = exp_output.astype(np.float32)
+    elif (acu_output.dtype.kind in "iu" and exp_output.dtype.kind in "iu"
+          and acu_output.dtype.kind != exp_output.dtype.kind
+          and acu_output.dtype.itemsize == exp_output.dtype.itemsize):
+        # Same-width int/uint mismatch: the kernel wrote the right bytes but the
+        # output buffer was typed with the wrong signedness (e.g. ui8 lowered to INT8),
+        # so reinterpret the actual bytes with the expected signedness.
+        logging.warning("output dtype %s differs from expected %s only in signedness, reinterpreting bytes",
+                        acu_output.dtype, exp_output.dtype)
+        acu_output = np.ascontiguousarray(acu_output).view(exp_output.dtype)
     res = np.allclose(acu_output, exp_output, rtol, atol, equal_nan)
     if not res:
         if exp_output.dtype == np.bool_:

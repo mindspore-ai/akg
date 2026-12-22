@@ -16,11 +16,13 @@
 
 #include <algorithm>
 #include "akg/Dialect/Linalg/Passes.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 
 namespace mlir {
 #define GEN_PASS_DECL_COPYRETURNEDFUNCARGS
@@ -32,6 +34,35 @@ namespace mlir {
 
 namespace {
 class CopyReturnedFuncArgs : public impl::CopyReturnedFuncArgsBase<CopyReturnedFuncArgs> {
+  /// Materialize a returned splat constant as `tensor.empty` + `linalg.fill`, so the
+  /// function writes into a temporary buffer that the later out-parameter rewrite can
+  /// alias. Otherwise bufferize turns the constant into a read-only global and the
+  /// kernel ends up without any store.
+  Value createFillForReturnedConstant(OpBuilder &b, Location loc, arith::ConstantOp cst) {
+    auto shaped = dyn_cast<ShapedType>(cst.getType());
+    auto dense = dyn_cast<DenseElementsAttr>(cst.getValue());
+    if (!shaped || !shaped.hasStaticShape() || !dense || !dense.isSplat()) {
+      return cst;
+    }
+    auto rankedTy = cast<RankedTensorType>(shaped);
+    Value empty = b.create<tensor::EmptyOp>(loc, rankedTy, ValueRange{});
+    Value scalar = b.create<arith::ConstantOp>(loc, dense.getSplatValue<TypedAttr>());
+    return b.create<linalg::FillOp>(loc, ValueRange{scalar}, ValueRange{empty}).getResult(0);
+  }
+
+  /// Follows the chain of view ops (collapse/expand shape, extract/insert slice,
+  /// ...) to the tensor that physically backs `v`. Returns `v` itself when it is
+  /// not a view.
+  static Value viewRoot(Value v) {
+    while (true) {
+      auto view = v.getDefiningOp<ViewLikeOpInterface>();
+      if (!view || view.getViewSource() == v) {
+        return v;
+      }
+      v = view.getViewSource();
+    }
+  }
+
   /// Insert `tensor.empty` + `linalg.copy` / `memref.alloc` + `linalg.copy` before
   /// `func.return` when an operand is a function block argument.
   Value createCopyForReturnedArg(OpBuilder &b, Location loc, Value src) {
@@ -71,6 +102,14 @@ class CopyReturnedFuncArgs : public impl::CopyReturnedFuncArgsBase<CopyReturnedF
       bool changed = false;
 
       for (Value v : ret.getOperands()) {
+        if (auto cst = v.getDefiningOp<arith::ConstantOp>()) {
+          Value fill = createFillForReturnedConstant(b, ret.getLoc(), cst);
+          if (fill != v) {
+            newOperands.push_back(fill);
+            changed = true;
+            continue;
+          }
+        }
         auto isBlockArgument = isa<BlockArgument>(v);
         auto it = std::find(newOperands.begin(), newOperands.end(), v);
 
@@ -90,8 +129,17 @@ class CopyReturnedFuncArgs : public impl::CopyReturnedFuncArgsBase<CopyReturnedF
           }
         }
 
+        // Two returned values that are views of the same non-argument tensor alias
+        // one buffer after bufferization, and the later out-parameter rewrite can
+        // alias only one of them to an output. Give every further alias its own
+        // buffer so each returned value is backed by a separate alloc.
+        Value root = viewRoot(v);
+        bool aliasesReturnedBuffer =
+            root != v && !isa<BlockArgument>(root) &&
+            llvm::any_of(newOperands, [&](Value seen) { return viewRoot(seen) == root; });
+
         if (it != newOperands.end() || isBlockArgument || fromInsertSliceWithArgSource ||
-            fromExtractSliceWithArgSource) {
+            fromExtractSliceWithArgSource || aliasesReturnedBuffer) {
           Value copy = createCopyForReturnedArg(b, ret.getLoc(), v);
           newOperands.push_back(copy);
           changed = true;

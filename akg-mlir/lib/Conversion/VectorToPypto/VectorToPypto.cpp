@@ -3797,6 +3797,36 @@ static bool canFoldArithmeticBroadcast(Operation *user, unsigned index, bool sta
 }
 
 // Fold each use independently. A store or another tile-only user keeps its broadcast.
+/// Lowers the scalar `memref.store`s the vectorizer left behind into
+/// `npuvector.broadcast` + `npuvector.transfer_write`, the same 0-D form its
+/// rank-0 sweep emits for load-fed chains, so the patterns below render them
+/// as `pl.store`. ShapeNormalization folds a fill of an all-singleton tensor
+/// into a rank-0 generic whose single store has no npuvector source for that
+/// sweep to anchor on; the bisheng backend accepts the scalar store as is.
+/// Only the index-free rank-0 form is handled; anything else still fails as
+/// an unlegalized `memref.store`.
+static void lowerScalarMemrefStores(func::FuncOp funcOp) {
+  SmallVector<memref::StoreOp> stores;
+  funcOp.walk([&](memref::StoreOp storeOp) {
+    auto memTy = dyn_cast<MemRefType>(storeOp.getMemRef().getType());
+    if (!memTy || memTy.getRank() != 0 || !storeOp.getIndices().empty()) {
+      return;
+    }
+    if (isa<FloatType, IntegerType, IndexType>(storeOp.getValue().getType())) {
+      stores.push_back(storeOp);
+    }
+  });
+  for (memref::StoreOp storeOp : stores) {
+    OpBuilder builder(storeOp);
+    auto vecType = npuvector::NPUVectorType::get({}, storeOp.getValue().getType());
+    Value broadcast = builder.create<npuvector::BroadcastOp>(storeOp.getLoc(), vecType, storeOp.getValue(),
+                                                             ValueRange{});
+    builder.create<npuvector::TransferWriteOp>(storeOp.getLoc(), Type(), broadcast, storeOp.getMemRef(),
+                                               ValueRange{});
+    storeOp.erase();
+  }
+}
+
 static void foldLiteralBroadcasts(func::FuncOp funcOp) {
   SmallVector<Operation *> deadCmps;
   funcOp.walk([&](npuvector::BroadcastOp broadcast) {
@@ -5581,6 +5611,10 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
     funcOp->setAttr(kPyptoKernelAttr, UnitAttr::get(ctx));
 
     foldStridedCollapseReads(funcOp);
+    // Must precede undoSizeOneShapeFolds: that fold only re-addresses
+    // transfer ops, so the store has to be a transfer_write before the
+    // rank-0 view it targets is folded back onto its [1,1] buffer.
+    lowerScalarMemrefStores(funcOp);
     undoSizeOneShapeFolds(funcOp);
     localizePrivateTiles(funcOp);
 
