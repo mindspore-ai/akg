@@ -23,6 +23,7 @@
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
+#include "llvm/ADT/TypeSwitch.h"
 
 namespace mlir {
 #define GEN_PASS_DECL_COPYRETURNEDFUNCARGS
@@ -50,17 +51,32 @@ class CopyReturnedFuncArgs : public impl::CopyReturnedFuncArgsBase<CopyReturnedF
     return b.create<linalg::FillOp>(loc, ValueRange{scalar}, ValueRange{empty}).getResult(0);
   }
 
+  /// Returns the tensor a view op looks at, or nullptr when `def` is not a view.
+  /// The tensor dialect does not implement ViewLikeOpInterface, so its reshape
+  /// and slice ops are handled explicitly.
+  static Value viewSource(Operation *def) {
+    if (auto view = dyn_cast<ViewLikeOpInterface>(def)) {
+      return view.getViewSource();
+    }
+    return TypeSwitch<Operation *, Value>(def)
+        .Case<tensor::CollapseShapeOp, tensor::ExpandShapeOp>([](auto op) { return op.getSrc(); })
+        .Case<tensor::ExtractSliceOp>([](auto op) { return op.getSource(); })
+        .Case<tensor::InsertSliceOp>([](auto op) { return op.getDest(); })
+        .Default([](Operation *) { return Value(); });
+  }
+
   /// Follows the chain of view ops (collapse/expand shape, extract/insert slice,
   /// ...) to the tensor that physically backs `v`. Returns `v` itself when it is
   /// not a view.
   static Value viewRoot(Value v) {
-    while (true) {
-      auto view = v.getDefiningOp<ViewLikeOpInterface>();
-      if (!view || view.getViewSource() == v) {
+    while (Operation *def = v.getDefiningOp()) {
+      Value src = viewSource(def);
+      if (!src || src == v) {
         return v;
       }
-      v = view.getViewSource();
+      v = src;
     }
+    return v;
   }
 
   /// Insert `tensor.empty` + `linalg.copy` / `memref.alloc` + `linalg.copy` before
@@ -110,36 +126,18 @@ class CopyReturnedFuncArgs : public impl::CopyReturnedFuncArgsBase<CopyReturnedF
             continue;
           }
         }
-        auto isBlockArgument = isa<BlockArgument>(v);
-        auto it = std::find(newOperands.begin(), newOperands.end(), v);
-
-        bool fromInsertSliceWithArgSource = false;
-        if (auto insertSlice = v.getDefiningOp<tensor::InsertSliceOp>()) {
-          Value src = insertSlice.getSource();
-          if (isa<BlockArgument>(src)) {
-            fromInsertSliceWithArgSource = true;
-          }
-        }
-
-        bool fromExtractSliceWithArgSource = false;
-        if (auto extractSlice = v.getDefiningOp<tensor::ExtractSliceOp>()) {
-          Value src = extractSlice.getSource();
-          if (isa<BlockArgument>(src)) {
-            fromExtractSliceWithArgSource = true;
-          }
-        }
-
-        // Two returned values that are views of the same non-argument tensor alias
-        // one buffer after bufferization, and the later out-parameter rewrite can
-        // alias only one of them to an output. Give every further alias its own
-        // buffer so each returned value is backed by a separate alloc.
+        // A returned value that is, or is a view of, a function argument, or
+        // whose buffer already backs an earlier returned value, cannot be
+        // aliased to an output of its own by the later out-parameter rewrite:
+        // the argument is an input, and two results on one buffer can be
+        // aliased to one output only. Give every such value its own copy so
+        // each returned value is backed by a separate alloc.
         Value root = viewRoot(v);
         bool aliasesReturnedBuffer =
-            root != v && !isa<BlockArgument>(root) &&
+            !isa<BlockArgument>(root) &&
             llvm::any_of(newOperands, [&](Value seen) { return viewRoot(seen) == root; });
 
-        if (it != newOperands.end() || isBlockArgument || fromInsertSliceWithArgSource ||
-            fromExtractSliceWithArgSource || aliasesReturnedBuffer) {
+        if (isa<BlockArgument>(root) || aliasesReturnedBuffer) {
           Value copy = createCopyForReturnedArg(b, ret.getLoc(), v);
           newOperands.push_back(copy);
           changed = true;
