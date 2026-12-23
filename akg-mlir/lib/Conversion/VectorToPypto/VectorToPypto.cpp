@@ -1755,20 +1755,6 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
       return success();
     }
 
-    // Rank-1 values go through a [1, N] reshape: tile stores need a 2D
-    // tile. The destination is either rank-1 (a row offset of 0 is
-    // prepended) or rank-2 (the tile's own row offset is used directly).
-    // The value extent may be dynamic; the read that allocated the tile
-    // bounds N.
-    if (valueType && destType && valueType.getRank() <= 1 && destType.hasStaticShape() &&
-        (destType.getRank() == 1 || destType.getRank() == 2)) {
-      if (failed(storeRankOneViaReshape(rewriter, loc, op, vector, destType, valueType))) {
-        return failure();
-      }
-      finishRewrite(rewriter, op);
-      return success();
-    }
-
     rewriter.create<pypto::StoreOp>(loc, mapped(rewriter, op.getVector()), mapped(rewriter, op.getSource()),
                                     mapped(rewriter, op.getIndices()));
     finishRewrite(rewriter, op);
@@ -1947,66 +1933,6 @@ class TransferWritePattern : public OpConversionPattern<TransferWriteOp> {
       return std::nullopt;
     }
     return operandTileExtent(def, depth);
-  }
-
-  static Value rankOneStoreView(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
-                                ShapedType destType) {
-    Type viewType;
-    if (auto memrefType = dyn_cast<MemRefType>(destType)) {
-      viewType = MemRefType::get({1, memrefType.getNumElements()}, memrefType.getElementType());
-    } else {
-      auto tensorType = cast<RankedTensorType>(destType);
-      viewType = RankedTensorType::get({1, tensorType.getNumElements()}, tensorType.getElementType());
-    }
-    // The view is a tensor-level reshape: create it at function scope,
-    // next to the destination's own view chain, not beside the store.
-    // The PyPTO emitter hoists entry-level view ops above the device
-    // scope; created inside it, the reshape would be materialized as a
-    // tile op, which tile.store rejects as its destination.
-    OpBuilder::InsertionGuard guard(rewriter);
-    if (Operation *destDef = op.getSource().getDefiningOp()) {
-      rewriter.setInsertionPointAfter(destDef);
-    } else if (auto funcOp = op->template getParentOfType<func::FuncOp>()) {
-      rewriter.setInsertionPointToStart(&funcOp.getBody().front());
-    }
-    return createReshape(rewriter, loc, pyptoExtentType(viewType, ValueRange()), mapped(rewriter, op.getSource()));
-  }
-
-  static LogicalResult storeRankOneViaReshape(ConversionPatternRewriter &rewriter, Location loc, TransferWriteOp op,
-                                              Value vector, ShapedType destType, ShapedType valueType) {
-    Type elemType = valueType.getElementType();
-    // A dynamic extent names no element count of its own: the tile was
-    // allocated by the producing read, whose maxSizes bound it.
-    std::optional<int64_t> dynamicExtent;
-    int64_t n = valueType.hasStaticShape() ? valueType.getNumElements() : ShapedType::kDynamic;
-    if (n == ShapedType::kDynamic) {
-      dynamicExtent = dynamicTileExtent(vector);
-      if (!dynamicExtent) {
-        return rewriter.notifyMatchFailure(op, "dynamic rank-1 store needs the tile's allocated extent");
-      }
-      n = *dynamicExtent;
-    }
-    Value input = mapped(rewriter, vector);
-    auto convertedTile = dyn_cast<pypto::TileType>(input.getType());
-    bool alreadyRow = valueType.getRank() == 0 && convertedTile && convertedTile.getRank() == 2;
-    Value reshaped = alreadyRow ? input : reshapeTileOp(rewriter, loc, vector, 1, n, elemType);
-    SmallVector<Value> offsetItems;
-    Value storeDest = op.getSource();
-    if (destType.getRank() == 1) {
-      // Prepend the [1, N] row offset, and store through a [1, N] view of
-      // the flat destination: PTOAS matches both the offset count and the
-      // partition shape to the destination's rank, so a 2D tile needs a
-      // 2D destination view.
-      offsetItems.push_back(rewriter.create<arith::ConstantIndexOp>(loc, 0));
-      storeDest = rankOneStoreView(rewriter, loc, op, destType);
-    }
-    llvm::append_range(offsetItems, op.getIndices());
-    // `pypto.store` keeps the offsets as explicit index operands;
-    // convert-pypto-to-emitpy folds the constant ones back into the
-    // `pl.store` offsets list.
-    rewriter.create<pypto::StoreOp>(loc, reshaped, mapped(rewriter, storeDest),
-                                    mapped(rewriter, ValueRange(offsetItems)));
-    return success();
   }
 
   static Value projectedStoreDynamicRows(ConversionPatternRewriter &rewriter, Value source, unsigned srcAxis) {
@@ -4396,25 +4322,32 @@ class InsertSlicePattern : public OpConversionPattern<npuvector::InsertSliceOp> 
 
   LogicalResult matchAndRewrite(npuvector::InsertSliceOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const override {
-    if (op->getUsers().empty() || llvm::any_of(op->getUsers(), [](Operation *user) {
-          return !isa<npuvector::TransferWriteOp, pypto::ReshapeOp>(user);
-        })) {
-      return rewriter.notifyMatchFailure(op, "insert_slice must feed a transfer write or reshape");
-    }
     if (llvm::any_of(op.getStrides(), [](Value stride) {
           auto value = constIndexValue(stride);
           return !value || *value != 1;
         })) {
       return rewriter.notifyMatchFailure(op, "only unit strides are supported");
     }
-    for (Operation *user : op->getUsers()) {
-      if (auto reshape = dyn_cast<pypto::ReshapeOp>(user)) {
-        rewriter.modifyOpInPlace(reshape, [&] { reshape.getSourceMutable().assign(adaptor.getSource()); });
-      } else {
-        cast<npuvector::TransferWriteOp>(user).getVectorMutable().assign(adaptor.getSource());
-      }
+    Value source = adaptor.getSource();
+    auto sourceType = dyn_cast<pypto::TileType>(source.getType());
+    auto destType = dyn_cast<pypto::TileType>(adaptor.getDest().getType());
+    if (!sourceType || !destType || sourceType.getRank() != destType.getRank() ||
+        op.getOffsets().size() != static_cast<size_t>(destType.getRank()) ||
+        op.getSizes().size() != static_cast<size_t>(sourceType.getRank())) {
+      return rewriter.notifyMatchFailure(op, "assemble requires rank-matched tile source and destination");
     }
-    rewriter.replaceOp(op, adaptor.getDest());
+    SmallVector<Value> extents;
+    bool needsValidWindow = false;
+    for (auto [size, shape] : llvm::zip(adaptor.getSizes(), sourceType.getShape())) {
+      extents.push_back(rewriter.create<arith::ConstantIndexOp>(op.getLoc(), shape));
+      needsValidWindow |= !constIndexValue(size).has_value() || constIndexValue(size) != shape;
+    }
+    if (needsValidWindow) {
+      source = createReshape(rewriter, op.getLoc(), sourceType, source, extents, adaptor.getSizes());
+    }
+    auto assemble = rewriter.create<pypto::AssembleOp>(op.getLoc(), destType, adaptor.getDest(), source,
+                                                       adaptor.getOffsets());
+    rewriter.replaceOp(op, assemble.getResult());
     return success();
   }
 };
@@ -4791,11 +4724,12 @@ static bool privateTileHasSequentialParents(Operation *user, Operation *alloc) {
 /// Validate one full-buffer access and collect its common logical tile type.
 static bool classifyPrivateTileAccess(Operation *user, memref::AllocOp alloc, Type &tileType) {
   auto buffer = alloc.getType();
+  bool scalarBuffer = buffer.getRank() == 0;
   ValueRange indices;
   Type accessType;
   if (auto read = dyn_cast<npuvector::TransferReadOp>(user)) {
     if (read.getMask()) return false;
-    if (llvm::any_of(read.getDynamicSizes(), [&](Value size) {
+    if (!scalarBuffer && llvm::any_of(read.getDynamicSizes(), [&](Value size) {
           return mixedIndexValue(size) != std::optional<int64_t>(buffer.getDimSize(0));
         })) return false;
     if (!privateTileReadPreservesSnapshot(read, alloc.getResult())) return false;
@@ -4811,8 +4745,13 @@ static bool classifyPrivateTileAccess(Operation *user, memref::AllocOp alloc, Ty
   auto shaped = dyn_cast<ShapedType>(accessType);
   if (!shaped || shaped.getShape() != buffer.getShape() ||
       shaped.getElementType() != buffer.getElementType() ||
-      indices.size() != 1 || mixedIndexValue(indices.front()) != std::optional<int64_t>(0) ||
       (tileType && tileType != accessType)) return false;
+  if (scalarBuffer) {
+    if (!indices.empty()) return false;
+  } else if (indices.size() != 1 ||
+             mixedIndexValue(indices.front()) != std::optional<int64_t>(0)) {
+    return false;
+  }
   tileType = accessType;
   return privateTileHasSequentialParents(user, alloc);
 }
@@ -4825,7 +4764,7 @@ static void localizePrivateTiles(func::FuncOp funcOp) {
   funcOp.walk([&](memref::AllocOp op) { allocs.push_back(op); });
   for (auto alloc : allocs) {
     auto buffer = alloc.getType();
-    if (!buffer.hasStaticShape() || buffer.getRank() != 1) continue;
+    if (!buffer.hasStaticShape() || (buffer.getRank() != 0 && buffer.getRank() != 1)) continue;
     Type tileType;
     bool supported = llvm::all_of(alloc.getResult().getUsers(), [&](Operation *user) {
       return classifyPrivateTileAccess(user, alloc, tileType);
@@ -4839,7 +4778,7 @@ static void localizePrivateTiles(func::FuncOp funcOp) {
         read.getResult().replaceAllUsesWith(slot);
       } else if (auto write = dyn_cast<npuvector::TransferWriteOp>(user)) {
         auto assign = builder.create<pypto::AssignOp>(write.getLoc(), slot, write.getVector());
-        assign->setAttr("valid_size", builder.getI64IntegerAttr(buffer.getDimSize(0)));
+        assign->setAttr("valid_size", builder.getI64IntegerAttr(buffer.getNumElements()));
       }
       user->erase();
     }
@@ -5205,192 +5144,6 @@ static void undoSizeOneShapeFolds(func::FuncOp funcOp) {
   }
 }
 
-/// One streaming-reduction tail window matched for the
-/// insert-slice-into-reduction peephole: the reduction over the inserted
-/// window, the insert itself, the window combine, the tail operand, and
-/// the window extract.
-struct InsertSliceFoldCandidate {
-  npuvector::ReductionOp red;
-  npuvector::InsertSliceOp ins;
-  Operation *bin;
-  Value tail;
-  npuvector::ExtractSliceOp ext;
-};
-
-/// The fold splits the reduction across the insert window; add, max and
-/// min all obey the absorption law because the extracted window carries
-/// every scratch value the insert overwrites.
-static bool isAbsorbableReductionKind(vector::CombiningKind kind) {
-  return kind == vector::CombiningKind::ADD || kind == vector::CombiningKind::MAXIMUMF ||
-         kind == vector::CombiningKind::MINIMUMF || kind == vector::CombiningKind::MAXSI ||
-         kind == vector::CombiningKind::MAXUI || kind == vector::CombiningKind::MINSI ||
-         kind == vector::CombiningKind::MINUI;
-}
-
-/// Only full reductions qualify: the fold sums the whole scratch tile, so
-/// every source axis must be reduced.
-static bool isFullReduction(npuvector::ReductionOp red, ShapedType shaped) {
-  if (auto dims = red.getReductionDims(); dims && !dims->empty()) {
-    if (dims->size() != static_cast<size_t>(shaped.getRank())) {
-      return false;
-    }
-    llvm::SmallDenseSet<int64_t> covered;
-    for (int64_t d : *dims) {
-      if (d < 0 || d >= static_cast<int64_t>(shaped.getRank()) || !covered.insert(d).second) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-/// The window combine must mirror the reduction kind: add pairs with
-/// addf/addi, max/maxui/maxsi with the matching arith spelling, and so
-/// does the min family.
-static bool binMatchesReductionKind(vector::CombiningKind kind, Operation *bin) {
-  return (kind == vector::CombiningKind::ADD && isa<arith::AddFOp, arith::AddIOp>(bin)) ||
-         (kind == vector::CombiningKind::MAXIMUMF && isa<arith::MaximumFOp>(bin)) ||
-         (kind == vector::CombiningKind::MINIMUMF && isa<arith::MinimumFOp>(bin)) ||
-         (kind == vector::CombiningKind::MAXSI && isa<arith::MaxSIOp>(bin)) ||
-         (kind == vector::CombiningKind::MAXUI && isa<arith::MaxUIOp>(bin)) ||
-         (kind == vector::CombiningKind::MINSI && isa<arith::MinSIOp>(bin)) ||
-         (kind == vector::CombiningKind::MINUI && isa<arith::MinUIOp>(bin));
-}
-
-static bool sameValueRanges(ValueRange a, ValueRange b) {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (auto [x, y] : llvm::zip(a, b)) {
-    if (x != y) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/// The bin combines the tail increment with the window extracted back
-/// out of the scratch tile: exactly one operand must be that extract,
-/// the other is the tail whose sum the fold splits out. Fails on two
-/// window extracts (ambiguous) or two plain operands.
-static bool disambiguateWindowOperands(Operation *bin, Value &tail, npuvector::ExtractSliceOp &ext) {
-  for (Value operand : bin->getOperands()) {
-    if (auto candidate = operand.getDefiningOp<npuvector::ExtractSliceOp>()) {
-      if (ext) {
-        return false;  // two window extracts: ambiguous
-      }
-      ext = candidate;
-    } else if (tail) {
-      return false;  // two non-extract operands
-    } else {
-      tail = operand;
-    }
-  }
-  return ext != nullptr;
-}
-
-/// The extract must read the same window the insert writes: the same dest
-/// buffer and identical offset/size/stride packs. A rank-reduced extract
-/// window changes the covered-position set; only full-rank windows (one
-/// keep_dim per source axis) keep the sum linear.
-static bool extractMatchesInsertWindow(npuvector::InsertSliceOp ins, npuvector::ExtractSliceOp ext) {
-  if (ext.getSource() != ins.getDest()) {
-    return false;
-  }
-  if (!sameValueRanges(ins.getOffsets(), ext.getOffsets()) || !sameValueRanges(ins.getSizes(), ext.getSizes()) ||
-      !sameValueRanges(ins.getStrides(), ext.getStrides())) {
-    return false;
-  }
-  return ext.getKeepDims().size() == ins.getOffsets().size();
-}
-
-/// Matches one reduction against the foldable streaming-tail shape:
-/// `reduction(insert_slice(bin(tail, extract_slice(scratch, win)),
-/// scratch, win))`. Returns nullopt when any leg of that shape is absent.
-static std::optional<InsertSliceFoldCandidate> matchInsertSliceFold(npuvector::ReductionOp red) {
-  vector::CombiningKind kind = red.getKind();
-  if (!isAbsorbableReductionKind(kind) || red.getAcc()) {
-    return std::nullopt;
-  }
-  auto shaped = dyn_cast<ShapedType>(red.getVector().getType());
-  if (!shaped || !isFullReduction(red, shaped)) {
-    return std::nullopt;
-  }
-  auto ins = red.getVector().getDefiningOp<npuvector::InsertSliceOp>();
-  if (!ins) {
-    return std::nullopt;
-  }
-  Operation *bin = ins.getSource().getDefiningOp();
-  if (!binMatchesReductionKind(kind, bin) || bin->getNumOperands() != 2) {
-    return std::nullopt;
-  }
-  InsertSliceFoldCandidate candidate;
-  if (!disambiguateWindowOperands(bin, candidate.tail, candidate.ext) ||
-      !extractMatchesInsertWindow(ins, candidate.ext)) {
-    return std::nullopt;
-  }
-  candidate.red = red;
-  candidate.ins = ins;
-  candidate.bin = bin;
-  return candidate;
-}
-
-/// Replaces one matched candidate: the reduction over the inserted window
-/// becomes the combine of the scratch and tail reductions, and the folded
-/// insert/extract/bin ops drop away when nothing else uses them.
-static void applyInsertSliceFold(InsertSliceFoldCandidate &item) {
-  OpBuilder builder(item.red);
-  Location loc = item.red.getLoc();
-  Type resultType = item.red->getResult(0).getType();
-  auto cloneOver = [&](Value vector) -> Value {
-    Operation *clone = builder.clone(*item.red);
-    clone->setOperand(0, vector);
-    return clone->getResult(0);
-  };
-  Value scratchSum = cloneOver(item.ins.getDest());
-  Value tailSum = cloneOver(item.tail);
-  // Combine the reduced tiles with the original reduction operator.
-  Operation *combine = builder.clone(*item.bin);
-  combine->setOperands(ValueRange({scratchSum, tailSum}));
-  combine->getResult(0).setType(resultType);
-  combine->removeAttr("reduction_axes");
-  combine->removeAttr("reduction_type");
-  Value sum = combine->getResult(0);
-  item.red->getResult(0).replaceAllUsesWith(sum);
-  item.red.erase();
-  if (item.ins->use_empty()) {
-    item.ins.erase();
-  }
-  if (item.bin->use_empty()) {
-    item.bin->erase();
-  }
-  if (item.ext->use_empty()) {
-    item.ext->erase();
-  }
-}
-
-/// Folds the streaming-reduction tail window the linalg vectorizer stamps
-/// over a scratch tile: `reduction(insert_slice(bin(tail, extract_slice(
-/// scratch, win)), scratch, win))` becomes `reduction(scratch) +
-/// reduction(tail)`. The sum is linear, so the window's read-modify-write
-/// is redundant when the only foldable shape is an add whose other operand
-/// is exactly the window extracted back out of the same scratch tile; the
-/// insert_slice itself then has no legal pypto lowering (the insert-slice
-/// pattern only feeds transfer_write/reshape users), which is what this
-/// peephole removes. Floating-point reassociation stays within the
-/// reduction_type="x" contract the vectorizer already stamps on the add.
-static void foldInsertSliceIntoReductions(func::FuncOp funcOp) {
-  SmallVector<InsertSliceFoldCandidate> work;
-  funcOp.walk([&](npuvector::ReductionOp red) {
-    if (auto candidate = matchInsertSliceFold(red)) {
-      work.push_back(*candidate);
-    }
-  });
-  for (InsertSliceFoldCandidate &item : work) {
-    applyInsertSliceFold(item);
-  }
-}
-
 /// Lifts a scalar-condition select onto the tile domain before the
 /// conversion: `select(cmpf(scalar, scalar), scalarBranch, tile)` cannot
 /// legalize -- `pl.tile.select` demands a packed predicate mask and a tile
@@ -5627,11 +5380,8 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
     }
 
 
-    // Pre-conversion peepholes over the npuvector IR: fold the
-    // streaming-reduction insert-slice windows onto sum linearity, and
-    // lift scalar-condition selects onto the tile domain, both before the
-    // type converter and target freeze the value types.
-    foldInsertSliceIntoReductions(funcOp);
+    // Pre-conversion rewrites over the npuvector IR run before the type
+    // converter and target freeze the value types.
     liftScalarCmpSelects(funcOp);
     foldLiteralBroadcasts(funcOp);
 

@@ -136,10 +136,8 @@ func.func @test_npuvector_ops(%arg0 : !npuvector<8x16xf32>, %arg1 : f32, %out : 
   // PYPTO: %[[SUM:.*]] = pypto.reduction sum, row, %[[ROW]], %[[TMP]] : {{.*}} -> !pypto.tile<f32, [1, 1]>
   // PYPTO-NOT: pypto.read
   // PYPTO-NOT: pypto.write
-  // PYPTO: %[[OUT:.*]] = pypto.reshape %arg2 : memref<1xf32> to memref<1x1xf32>
   // PYPTO-NOT: pypto.read
   // PYPTO-NOT: pypto.write
-  // PYPTO: pypto.store %[[SUM]], %[[OUT]][{{.*}}] : !pypto.tile<f32, [1, 1]>, memref<1x1xf32>
 
   %b = npuvector.broadcast %arg1 : f32 to !npuvector<16x8xf32>
   %t = npuvector.transpose %arg0, [1, 0] : !npuvector<8x16xf32> to !npuvector<16x8xf32>
@@ -293,7 +291,7 @@ func.func @test_partial_reduction_and_casts(%arg0 : !npuvector<4x8xi32>) -> !npu
   // PYPTO: %[[R:.*]] = pypto.reduction max, col, %arg0, %[[TMP]] : !pypto.tile<i32, [4, 8]>, {{.*}} -> !pypto.tile<i32, [8]>
   // PYPTO: %[[E:.*]] = pypto.cast %[[R]] : !pypto.tile<i32, [8]> to !pypto.tile<i64, [8]>
   // PYPTO: %[[W:.*]] = pypto.cast %[[E]] {saturation_mode = "off"} : !pypto.tile<i64, [8]> to !pypto.tile<i32, [8]>
-  // PYPTO: pypto.store {{.*}}, {{.*}} : !pypto.tile<i32, [1, 8]>, memref<1x8xi32>
+  // PYPTO: pypto.store {{.*}}, %arg1[{{.*}}] : !pypto.tile<i32, [8]>, memref<8xi32>
 
   %r = npuvector.reduction <maxsi>, %arg0 {reduction_dims = array<i64: 0>} : !npuvector<4x8xi32> into !npuvector<8xi32>
   %e = npuvector.extsi %r : !npuvector<8xi32> to !npuvector<8xi64>
@@ -323,10 +321,8 @@ func.func @test_rank1_full_reduction(%arg0 : !npuvector<3072xf32>, %out : memref
   // PYPTO: %[[SUM:.*]] = pypto.reduction sum, row, %[[ROW]], %[[TMP]] : {{.*}} -> !pypto.tile<f32, [1, 1]>
   // PYPTO-NOT: pypto.read
   // PYPTO-NOT: pypto.write
-  // PYPTO: %[[OUT:.*]] = pypto.reshape %arg1 : memref<1xf32> to memref<1x1xf32>
   // PYPTO-NOT: pypto.read
   // PYPTO-NOT: pypto.write
-  // PYPTO: pypto.store %[[SUM]], %[[OUT]][{{.*}}] : !pypto.tile<f32, [1, 1]>, memref<1x1xf32>
 
   %r = npuvector.reduction <add>, %arg0 : !npuvector<3072xf32> into !npuvector.f32
   %view = memref.expand_shape %out [] output_shape [1] : memref<f32> into memref<1xf32>
@@ -347,7 +343,6 @@ func.func @test_select_alloc(%arg0 : vector<8xf32>, %arg1 : vector<8xf32>) -> me
   // CHECK: %[[V1:.*]] = emitpy.call_opaque "pl.load"(%arg1)
   // The appended output parameter is rewritten into a [1, 8] memref view:
   // the tile store needs a memref destination.
-  // CHECK: %[[OUT:.*]] = emitpy.call_opaque "pl.reshape"(%arg2) {args = [0 : index, #emitpy.opaque<"{{\[1, 8\]}}">
   // Splat tile constants map onto pl.tile.full.
   // CHECK: %[[C:.*]] = emitpy.call_opaque "pl.tile.full"()
   // CHECK: %[[CMP:.*]] = emitpy.call_opaque "pl.cmp"(%[[V0]], %[[V1]])
@@ -357,8 +352,7 @@ func.func @test_select_alloc(%arg0 : vector<8xf32>, %arg1 : vector<8xf32>) -> me
   // The allocation became an appended output parameter, presented as a [1, 8]
   // tensor because tile stores need a 2D destination; the tile is reshaped
   // through the matching view and stored into it.
-  // CHECK: %[[R2:.*]] = emitpy.call_opaque "pl.reshape"(%[[SEL]])
-  // CHECK: emitpy.call_opaque "pl.store"(%[[R2]], %[[OUT]])
+  // CHECK: emitpy.call_opaque "pl.store"(%[[SEL]], %arg2)
 
   // The splat constant, the comparison, the select and the store side
   // with its [1, 8] reshape glue all ride in the pypto layer after the
@@ -530,8 +524,7 @@ func.func @test_store_through_view(%arg0 : memref<64x64xi32>, %arg1 : memref<64x
   // CHECK: %[[ROUT:.*]] = emitpy.call_opaque "pl.reshape"(%arg1)
   // The tile store needs a 2D memref destination: the flat output view is
   // reshaped again into a [1, 4096] memref.
-  // CHECK: %[[OUT:.*]] = emitpy.call_opaque "pl.reshape"(%[[ROUT]]) {args = [0 : index, #emitpy.opaque<"{{\[1, 4096\]}}">
-  // CHECK: emitpy.call_opaque "pl.store"({{.*}}, %[[OUT]])
+  // CHECK: emitpy.call_opaque "pl.store"({{.*}}, %[[ROUT]])
 
   // The collapse views of the parameters, the [1, N] store-destination
   // reshape and the tile store all ride in the pypto layer after the
@@ -539,8 +532,7 @@ func.func @test_store_through_view(%arg0 : memref<64x64xi32>, %arg1 : memref<64x
   // PYPTO-LABEL: func.func @test_store_through_view(
   // PYPTO: %[[RIN:.*]] = pypto.reshape %arg0 : memref<64x64xi32> to memref<4096xi32>
   // PYPTO: %[[ROUT:.*]] = pypto.reshape %arg1 : memref<64x64xi32> to memref<4096xi32>
-  // PYPTO: %[[OUT:.*]] = pypto.reshape %[[ROUT]] : memref<4096xi32> to memref<1x4096xi32>
-  // PYPTO: pypto.store {{.*}}, %[[OUT]][{{.*}}] : !pypto.tile<i32, [1, 86]>, memref<1x4096xi32>
+  // PYPTO: pypto.store {{.*}}, %[[ROUT]][{{.*}}] : !pypto.tile<i32, [86]>, memref<4096xi32>
 
   %c0 = arith.constant 0 : index
   %c86 = arith.constant 86 : index
@@ -593,7 +585,6 @@ func.func @test_collapse_and_dynamic_npuvector(%arg0 : memref<64x64xi32>, %arg1 
   // CHECK-SAME: -> memref<4096xi32>
   // The tile store needs a 2D memref destination: the flat output view is
   // reshaped again into a [1, 4096] memref.
-  // CHECK: %[[OUT:.*]] = emitpy.call_opaque "pl.reshape"(%[[FLAT1]]) {args = [0 : index, #emitpy.opaque<"{{\[1, 4096\]}}">
   // CHECK: emitpy.for %{{.+}} = %{{.+}} to %{{.+}} step %{{.+}} : index {
   // Index arithmetic lowers to scalar pl calls: floordivsi keeps Python
   // floor semantics through its own infix pseudo-callee, and minsi becomes
@@ -607,9 +598,8 @@ func.func @test_collapse_and_dynamic_npuvector(%arg0 : memref<64x64xi32>, %arg1 
   // CHECK-SAME: -> !emitpy.opaque<"pl.Tile{{\[\[86\], pl\.INT32\]}}">
   // The broadcast scalar feeds the tile add directly.
   // CHECK: %[[SUM:.*]] = emitpy.call_opaque "pl.add"(%[[V]], %{{.+}}) : (!emitpy.opaque<"pl.Tile{{\[\[86\], pl\.INT32\]}}">, i32) -> !emitpy.opaque<"pl.Tile{{\[\[86\], pl\.INT32\]}}">
-  // Reshape the sum for the 2D store at the dynamic base offset.
-  // CHECK: %[[RTILE:.*]] = emitpy.call_opaque "pl.reshape"(%[[SUM]]) {args = [0 : index, #emitpy.opaque<"{{\[1, 86\]}}">
-  // CHECK: emitpy.call_opaque "pl.store"(%[[RTILE]], %[[OUT]], {{.+}}, %[[BEG]]) {args = [0 : index, {{\[[0-9]+ : index, [0-9]+ : index\]}}, 1 : index]
+  // The rank-1 result is stored directly through the flat view.
+  // CHECK: emitpy.call_opaque "pl.store"(%[[SUM]], {{.*}}, %[[BEG]])
 
   // The collapse views ride in the pypto layer together with the scalar
   // index arithmetic; the floor division keeps its floordivsi pseudo-callee
@@ -857,16 +847,14 @@ func.func @test_padded_operations(%arg0 : memref<1x6xf32>, %arg1 : memref<1xf32>
   // PYPTO: %[[MUL:.*]] = pypto.mul %[[DIV]], {{.*}} to !pypto.tile<f32, [6]>
   // PYPTO: %[[INT:.*]] = pypto.cast %[[MUL]] {{.*}} : !pypto.tile<f32, [6]> to !pypto.tile<i32, [6]>
   // PYPTO: %[[FLOOR:.*]] = pypto.cast %[[INT]] : !pypto.tile<i32, [6]> to !pypto.tile<f32, [6]>
-  // PYPTO: %[[ROWS:.*]] = pypto.reshape %[[FLOOR]] : !pypto.tile<f32, [6]> to !pypto.tile<f32, [1, 6]>
-  // PYPTO: pypto.store %[[ROWS]], %arg2[{{.*}}]
+  // PYPTO: pypto.store %[[FLOOR]], %arg2[{{.*}}]
   // PYPTO: %[[MATRIX:.*]] = pypto.load %arg3[{{.*}}] : memref<8x6xf32> -> !pypto.tile<f32, [8, 6]>
   // PYPTO: %[[T:.*]] = pypto.transpose %[[MATRIX]], 0, 1 : !pypto.tile<f32, [8, 6]> to !pypto.tile<f32, [6, 8]>
   // PYPTO: pypto.store %[[T]], %arg4[{{.*}}] : !pypto.tile<f32, [6, 8]>, memref<6x8xf32>
   // CHECK-LABEL: func.func @test_padded_operations(
   // CHECK: %[[INT:.*]] = emitpy.call_opaque "pl.cast"{{.*}} -> !emitpy.opaque<"pl.Tile{{\[\[6\], pl\.INT32\]}}">
   // CHECK: emitpy.call_opaque "pl.cast"(%[[INT]]) {{.*}} -> !emitpy.opaque<"pl.Tile{{\[\[6\], pl\.FP32\]}}">
-  // CHECK: %[[ROW:.*]] = emitpy.call_opaque "pl.reshape"{{.*}}#emitpy.opaque<"[1, 6]">
-  // CHECK: emitpy.call_opaque "pl.store"(%[[ROW]], %arg2)
+  // CHECK: emitpy.call_opaque "pl.store"({{.*}}, %arg2)
   // CHECK: %[[T:.*]] = emitpy.call_opaque "pl.transpose"{{.*}} -> !emitpy.opaque<"pl.Tile{{\[\[6, 8\], pl\.FP32\]}}">
   // CHECK: emitpy.call_opaque "pl.store"(%[[T]], %arg4)
 
@@ -898,7 +886,6 @@ func.func @test_mapped_cmp_select(%arg0 : memref<10xi64>, %arg1 : memref<10xi8>,
   // PYPTO: %[[MASK:.*]] = pypto.cmp ge, %[[DIFF]], {{.*}} -> !pypto.tile<i1, [10]>
   // PYPTO: %[[SELECTED:.*]] = pypto.select %[[MASK]], %[[DIFF]], {{.*}} : !pypto.tile<i1, [10]>, !pypto.tile<i32, [10]>, i32 to !pypto.tile<i32, [10]>
   // PYPTO: %[[WIDE:.*]] = pypto.cast %[[SELECTED]] : !pypto.tile<i32, [10]> to !pypto.tile<i64, [10]>
-  // PYPTO: pypto.reshape %[[WIDE]] : !pypto.tile<i64, [10]> to !pypto.tile<i64, [1, 10]>
   // PYPTO: %[[DATA:.*]] = pypto.load %arg4[{{.*}}] : memref<2x32xf32> -> !pypto.tile<f32, [2, 32]>
   // PYPTO: %[[CARRIER:.*]] = pypto.tile_full "0.0" : !pypto.tile<f32, [2, 32]>
   // PYPTO: %[[EXPANDED:.*]] = pypto.col_expand_add %[[CARRIER]], {{.*}} to !pypto.tile<f32, [2, 32]>
@@ -909,10 +896,8 @@ func.func @test_mapped_cmp_select(%arg0 : memref<10xi64>, %arg1 : memref<10xi8>,
   // PYPTO: %[[COLUMN_SELECT:.*]] = pypto.select %[[INV]], %[[DATA]], {{.*}} : !pypto.tile<i1, [2, 32]>, !pypto.tile<f32, [2, 32]>, f32 to !pypto.tile<f32, [2, 32]>
   // PYPTO: pypto.store %[[COLUMN_SELECT]], %arg5[{{.*}}]
   // CHECK-LABEL: func.func @test_mapped_cmp_select(
-  // CHECK: %[[OUT:.*]] = emitpy.call_opaque "pl.reshape"(%arg2)
   // CHECK: emitpy.call_opaque "pl.cast"{{.*}} -> !emitpy.opaque<"pl.Tile{{\[\[10\], pl\.INT64\]}}">
-  // CHECK: %[[ROW:.*]] = emitpy.call_opaque "pl.reshape"{{.*}}#emitpy.opaque<"[1, 10]">
-  // CHECK: emitpy.call_opaque "pl.store"(%[[ROW]], %[[OUT]])
+  // CHECK: emitpy.call_opaque "pl.store"({{.*}}, %arg2)
   // CHECK: %[[COLUMN_SELECT:.*]] = emitpy.call_opaque "pl.tile.select"{{.*}} -> !emitpy.opaque<"pl.Tile{{\[\[2, 32\], pl\.FP32\]}}">
   // CHECK: emitpy.call_opaque "pl.store"(%[[COLUMN_SELECT]], %arg5)
 
@@ -956,8 +941,7 @@ func.func @test_padded_cmp_narrow_cast(%arg0 : memref<1x6xf32>, %arg1 : memref<1
   // PYPTO: %[[LOAD:.*]] = pypto.load %arg0[{{.*}}] : memref<1x6xf32> -> !pypto.tile<f32, [1, 6]>
   // PYPTO: %[[INT:.*]] = pypto.select {{.*}} to !pypto.tile<i32, [6]>
   // The extension to i32 folds into the unpacking select.
-  // PYPTO: %[[ROWS:.*]] = pypto.reshape %[[INT]] : !pypto.tile<i32, [6]> to !pypto.tile<i32, [1, 6]>
-  // PYPTO: pypto.store %[[ROWS]], %arg1[{{.*}}]
+  // PYPTO: pypto.store %[[INT]], %arg1[{{.*}}]
   // PYPTO: %[[MASK:.*]] = pypto.cmp lt, {{.*}} -> !pypto.tile<i1, [2, 6]>
   // PYPTO: %[[ONE:.*]] = pypto.tile_full "1" : !pypto.tile<i32, [2, 6]>
   // PYPTO: %[[ZERO:.*]] = pypto.tile_full "0" : !pypto.tile<i32, [2, 6]>
@@ -1009,8 +993,7 @@ func.func @scalar_bf16_masked_fill(%mask : memref<32xi8>, %input : memref<32xbf1
   // PYPTO: %[[COND:.*]] = pypto.cmp eq, %[[MASK]], {{.*}} -> !pypto.tile<i1, [1]>
   // PYPTO: %[[SELECTED:.*]] = pypto.select %[[COND]], %[[WIDE]], %{{.*}} :
   // PYPTO: %[[RESULT:.*]] = pypto.cast %[[SELECTED]] : !pypto.tile<f32, [1]> to !pypto.tile<bf16, [1]>
-  // PYPTO: %[[ROW:.*]] = pypto.reshape %[[RESULT]] : !pypto.tile<bf16, [1]> to !pypto.tile<bf16, [1, 1]>
-  // PYPTO: pypto.store %[[ROW]], %{{.*}}[%{{.*}}, %arg3] : !pypto.tile<bf16, [1, 1]>, memref<1x32xbf16>
+  // PYPTO: pypto.store %[[RESULT]], %arg2[{{.*}}]
 
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
@@ -1078,36 +1061,29 @@ func.func @test_tile_allocation_padding(%input : !npuvector<512x2xf32>, %full_ou
 
 // -----
 
-// Each of the 32 blocks owns one element of the promoted workspace.
+// Each block keeps the scalar workspace in a local tile.
 func.func @test_spmd_rank0_workspace(%arg0 : memref<32xf32>, %arg1 : memref<32xf32>) {
   // CHECK-LABEL: func.func @test_spmd_rank0_workspace(
-  // CHECK-SAME: %arg2: !emitpy.opaque<"pl.Tensor{{\[\[1, 32\], pl\.FP32\]}}">
-  // The promoted workspace stays InOut: it is both read and written.
-  // CHECK-SAME: attributes {emitpy.inout_args = array<i64: 2>, emitpy.out_args = array<i64: 1>, emitpy.pypto_kernel}
+  // CHECK-SAME: %arg0: !emitpy.opaque<"pl.Tensor{{.*FP32.*}}">, %arg1: !emitpy.opaque<"pl.Tensor{{.*FP32.*}}">
+  // The private allocation is not promoted to a kernel argument.
+  // CHECK-SAME: attributes {emitpy.out_args = array<i64: 1>, emitpy.pypto_kernel}
   // CHECK: emitpy.spmd_scope (%[[BLK:.*]]) in (32) {
-  // CHECK: emitpy.literal "0" : index
-  // CHECK: %[[INIT:.*]] = emitpy.call_opaque "pl.reshape"{{.*}} -> !emitpy.opaque<"pl.Tile{{\[\[1, 1\]}}, pl.FP32]">
-  // CHECK-NEXT: emitpy.call_opaque "pl.store"(%[[INIT]], %arg2, %{{.*}}, %[[BLK]])
+  // CHECK: emitpy.call_opaque "pl.create_tile"
+  // CHECK: emitpy.call_opaque "pl.tile.full"
   // CHECK: %[[INPUT:.*]] = emitpy.call_opaque "pl.load"(%arg0, %[[BLK]])
-  // CHECK: %[[ACC:.*]] = emitpy.call_opaque "pl.load"(%arg2, %{{.*}}, %[[BLK]]) {{.*}}[1, 1]
-  // CHECK: %[[VIEW:.*]] = emitpy.call_opaque "pl.reshape"(%[[ACC]])
-  // CHECK: %[[SUM:.*]] = emitpy.call_opaque "pl.add"(%[[INPUT]], %[[VIEW]])
+  // CHECK: %[[SUM:.*]] = emitpy.call_opaque "pl.add"(%[[INPUT]], %{{.*}})
   // CHECK: %[[ROW:.*]] = emitpy.call_opaque "pl.reshape"(%[[SUM]])
-  // CHECK: emitpy.call_opaque "pl.store"(%[[ROW]], %arg2, %{{.*}}, %[[BLK]])
+  // CHECK: emitpy.call_opaque "pl.store"(%{{.*}}, %{{.*}}
 
   // PYPTO-LABEL: func.func @test_spmd_rank0_workspace(
-  // PYPTO-SAME: %arg2: memref<1x32xf32>
-  // PYPTO-SAME: attributes {emitpy.inout_args = array<i64: 2>, emitpy.out_args = array<i64: 1>, emitpy.pypto_kernel}
+  // PYPTO-SAME: %arg0: memref<32xf32>, %arg1: memref<32xf32>
+  // PYPTO-SAME: attributes {emitpy.out_args = array<i64: 1>, emitpy.pypto_kernel}
   // PYPTO: pypto.spmd (%[[BLK:.*]]) in (32) {
-  // PYPTO: %[[STRIDE:.*]] = arith.constant 1 : index
-  // PYPTO: %[[OFF:.*]] = arith.muli %[[BLK]], %[[STRIDE]] : index
-  // PYPTO: pypto.store %{{.*}}, %arg2[%{{.*}}, %[[OFF]]] : !pypto.tile<f32, [1, 1]>, memref<1x32xf32>
+  // PYPTO: %[[ACC:.*]] = pypto.create_tile : <f32, [1]>
+  // PYPTO: pypto.tile_full "0.0" : !pypto.tile<f32, [1]>
   // PYPTO: %[[INPUT:.*]] = pypto.load %arg0[%[[BLK]]]
-  // PYPTO: %[[ACC:.*]] = pypto.load %arg2[%{{.*}}, %[[OFF]]] : memref<1x32xf32> -> !pypto.tile<f32, [1, 1]>
-  // PYPTO: %[[VIEW:.*]] = pypto.reshape %[[ACC]] : !pypto.tile<f32, [1, 1]> to !pypto.tile<f32, [1]>
-  // PYPTO: %[[SUM:.*]] = pypto.add %[[INPUT]], %[[VIEW]] : {{.*}} to !pypto.tile<f32, [1]>
-  // PYPTO: %[[ROW:.*]] = pypto.reshape %[[SUM]] : !pypto.tile<f32, [1]> to !pypto.tile<f32, [1, 1]>
-  // PYPTO: pypto.store %[[ROW]], %arg2[%{{.*}}, %[[OFF]]] : !pypto.tile<f32, [1, 1]>, memref<1x32xf32>
+  // PYPTO: %[[SUM:.*]] = pypto.add %[[INPUT]], %[[ACC]] : {{.*}} to !pypto.tile<f32, [1]>
+  // PYPTO: pypto.assign {{.*}}, %[[SUM]] {valid_size = 1 : i64}
 
   %cf0 = arith.constant 0.0 : f32
   scf.forall (%blk) in (32) {
@@ -1186,7 +1162,6 @@ func.func @test_int_narrow_and_zero_extend(%arg0 : memref<8xi32>, %arg1 : memref
   // CHECK: %[[MASKED:.*]] = emitpy.call_opaque "pl.cast"(%[[NARROW]]) {args = [0 : index, #emitpy.opaque<"pl.INT32">], keyword_args = ["", ""]}
   // CHECK: %[[SUM:.*]] = emitpy.call_opaque "pl.add"(%[[ZEROED]], %[[MASKED]])
   // CHECK-NOT: pl.and_
-  // CHECK: emitpy.call_opaque "pl.reshape"(%[[SUM]])
   // CHECK: emitpy.call_opaque "pl.store"({{%[0-9]+}}, {{.*}})
 
   // PYPTO-LABEL: func.func @test_int_narrow_and_zero_extend(
@@ -1221,16 +1196,14 @@ func.func @test_dynamic_and_rank_one_store(%arg0: memref<2048xi8>, %arg1: memref
   // CHECK-LABEL: func.func @test_dynamic_and_rank_one_store(
   // CHECK: emitpy.call_opaque "pl.and_"({{.*}}, {{.*}}) : (!emitpy.opaque<"pl.Tile{{\[}}[64], pl.INT32{{\]}}">
   // CHECK: %[[MUL:.*]] = emitpy.call_opaque "pl.mul"({{.*}}, {{.*}})
-  // CHECK: emitpy.call_opaque "pl.reshape"(%[[MUL]]) {args = [0 : index, #emitpy.opaque<"[1, 64]">]
-  // CHECK: emitpy.call_opaque "pl.store"({{.*}}, {{.*}}) {args = [0 : index, #emitpy.opaque<"[0, 0]">, 1 : index]
+  // CHECK: emitpy.call_opaque "pl.store"({{.*}}, {{.*}}) {args = [0 : index, #emitpy.opaque<"[0]">, 1 : index]
 
   // PYPTO-LABEL: func.func @test_dynamic_and_rank_one_store(
   // PYPTO: %[[CAST:.*]] = pypto.cast {{.*}} : !pypto.tile<i8, [64]> to !pypto.tile<i32, [64]>
   // PYPTO: %[[OTHER:.*]] = pypto.load {{.*}} -> !pypto.tile<i32, [64]>
   // PYPTO: %[[AND:.*]] = pypto.and %[[CAST]], %[[OTHER]] : {{.*}} to !pypto.tile<i32, [64]>
   // PYPTO: %[[SCALED:.*]] = pypto.mul %[[AND]], {{.*}} : !pypto.tile<i32, [64]>, i32 to !pypto.tile<i32, [64]>
-  // PYPTO: %[[ROW:.*]] = pypto.reshape %[[SCALED]] : !pypto.tile<i32, [64]> to !pypto.tile<i32, [1, 64]>
-  // PYPTO: pypto.store %[[ROW]], {{.*}} : !pypto.tile<i32, [1, 64]>, memref<1x2048xi32>
+  // PYPTO: pypto.store %[[SCALED]], {{.*}} : !pypto.tile<i32, [64]>, memref<2048xi32>
 
   %c0 = arith.constant 0 : index
   %c64 = arith.constant 64 : index

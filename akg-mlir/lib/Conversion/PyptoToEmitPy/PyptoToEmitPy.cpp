@@ -1809,6 +1809,31 @@ class StoreOpPattern : public OpConversionPattern<pypto::StoreOp> {
   }
 };
 
+class AssembleOpPattern : public OpConversionPattern<pypto::AssembleOp> {
+ public:
+  using OpConversionPattern<pypto::AssembleOp>::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(pypto::AssembleOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Type resultType = getTypeConverter()->convertType(op.getResult().getType());
+    if (!resultType) {
+      return rewriter.notifyMatchFailure(op, "result type has no emitpy counterpart");
+    }
+    SmallVector<Value> operands{adaptor.getTarget(), adaptor.getSource()};
+    SmallVector<Value> offsets(adaptor.getOffsets());
+    if (offsets.size() == 1) {
+      offsets.insert(offsets.begin(), rewriter.create<arith::ConstantIndexOp>(op.getLoc(), 0));
+    }
+    Attribute offsetsArg = buildOffsetsArg(rewriter, offsets, operands);
+    SmallVector<Attribute> args{rewriter.getIndexAttr(0), rewriter.getIndexAttr(1), offsetsArg};
+    SmallVector<Attribute> keywords{rewriter.getStringAttr(""), rewriter.getStringAttr(""),
+                                   rewriter.getStringAttr("")};
+    rewriter.replaceOpWithNewOp<emitpy::CallOpaqueOp>(op, resultType, "pl.assemble", ValueRange(operands),
+                                                      rewriter.getArrayAttr(args), rewriter.getArrayAttr(keywords));
+    return success();
+  }
+};
+
 //===----------------------------------------------------------------------===//
 // Kernel finalization (pipeline form)
 //===----------------------------------------------------------------------===//
@@ -2048,7 +2073,8 @@ struct ConvertPyptoToEmitPyPass : impl::ConvertPyptoToEmitPyBase<ConvertPyptoToE
     patterns.add<ConstantOpPattern, TileFullOpPattern, FillPadExpandOpPattern, CreateTileOpPattern, SliceOpPattern,
                  ReshapeOpPattern, TransposeOpPattern, GatherMaskOpPattern, ReinterpretViewOpPattern, CastOpPattern,
                  CmpOpPattern,
-                 ReductionOpPattern, ReadOpPattern, WriteOpPattern, LoadOpPattern, StoreOpPattern, MatmulOpPattern>(
+                 ReductionOpPattern, ReadOpPattern, WriteOpPattern, LoadOpPattern, StoreOpPattern, AssembleOpPattern,
+                 MatmulOpPattern>(
       typeConverter, patterns.getContext());
     patterns.add<ScalarIfPattern, LocalAssignOpPattern, IndexConstantOpPattern, SpmdOpPattern,
                  CountedLoopPattern<pypto::RangeOp>, CountedLoopPattern<pypto::PipelineOp>>(typeConverter,
