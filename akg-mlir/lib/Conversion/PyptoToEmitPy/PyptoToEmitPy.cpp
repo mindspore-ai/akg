@@ -1995,12 +1995,14 @@ static void populateCallOpaquePatterns(RewritePatternSet &patterns, TypeConverte
   patterns.add<OpToCallOpaquePattern<pypto::DivOp>>(typeConverter, patterns.getContext(), "pl.div");
   // Row-broadcast binaries: the [rows, 1] row vector operand broadcasts
   // across the tile's columns at runtime.
+  patterns.add<OpToCallOpaquePattern<pypto::RowExpandOp>>(typeConverter, patterns.getContext(), "pl.row_expand");
   patterns.add<OpToCallOpaquePattern<pypto::RowExpandAddOp>>(typeConverter, patterns.getContext(), "pl.row_expand_add");
   patterns.add<OpToCallOpaquePattern<pypto::RowExpandSubOp>>(typeConverter, patterns.getContext(), "pl.row_expand_sub");
   patterns.add<OpToCallOpaquePattern<pypto::RowExpandMulOp>>(typeConverter, patterns.getContext(), "pl.row_expand_mul");
   patterns.add<OpToCallOpaquePattern<pypto::RowExpandDivOp>>(typeConverter, patterns.getContext(), "pl.row_expand_div");
   // Column-broadcast binaries: the [1, cols] column vector operand
   // broadcasts across the tile's rows at runtime.
+  patterns.add<OpToCallOpaquePattern<pypto::ColExpandOp>>(typeConverter, patterns.getContext(), "pl.col_expand");
   patterns.add<OpToCallOpaquePattern<pypto::ColExpandAddOp>>(typeConverter, patterns.getContext(), "pl.col_expand_add");
   patterns.add<OpToCallOpaquePattern<pypto::ColExpandSubOp>>(typeConverter, patterns.getContext(), "pl.col_expand_sub");
   patterns.add<OpToCallOpaquePattern<pypto::ColExpandMulOp>>(typeConverter, patterns.getContext(), "pl.col_expand_mul");

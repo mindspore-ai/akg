@@ -30,6 +30,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/MathExtras.h"
 
 namespace mlir {
@@ -52,11 +53,25 @@ using pypto::TileType;
 
 using akg::pto::allocationUnit;
 
+// The row/col expand families: the arithmetic members plus the pure
+// `pypto.row_expand`/`pypto.col_expand` broadcasts. Every member keeps the
+// tile operand's shape and valid window; only the arithmetic members accept
+// the packed single-row carrier a widened coefficient column produces.
+static bool isRowExpandFamily(Operation *op) {
+  return isa<pypto::RowExpandOp, pypto::RowExpandAddOp, pypto::RowExpandSubOp, pypto::RowExpandMulOp,
+             pypto::RowExpandDivOp>(op);
+}
+
+static bool isColExpandFamily(Operation *op) {
+  return isa<pypto::ColExpandOp, pypto::ColExpandAddOp, pypto::ColExpandSubOp, pypto::ColExpandMulOp,
+             pypto::ColExpandDivOp>(op);
+}
+
+static bool isExpandFamily(Operation *op) { return isRowExpandFamily(op) || isColExpandFamily(op); }
+
 Value validExtentsSource(Operation *op) {
   if (auto view = dyn_cast_or_null<pypto::ReshapeOp>(op)) return view.getSource();
-  if (isa_and_nonnull<pypto::RowExpandAddOp, pypto::RowExpandSubOp, pypto::RowExpandMulOp, pypto::RowExpandDivOp,
-                      pypto::ColExpandAddOp, pypto::ColExpandSubOp, pypto::ColExpandMulOp, pypto::ColExpandDivOp>(op))
-    return op->getOperand(0);
+  if (isExpandFamily(op)) return op->getOperand(0);
   if (auto select = dyn_cast_or_null<pypto::SelectOp>(op))
     return isa<TileType>(select.getTrueValue().getType()) ? select.getTrueValue() : select.getFalseValue();
   if (op && isSameShapeOp(op)) {
@@ -462,15 +477,13 @@ LogicalResult verifyAlignedOperation(Operation *operation, bool singleValidRow) 
     llvm::append_range(values, operation->getResults());
     return verifySameShape(operation, values);
   }
-  if (auto op = dyn_cast<pypto::RowExpandAddOp>(operation)) return verifyAlignedRowExpand(op, singleValidRow);
-  if (auto op = dyn_cast<pypto::RowExpandSubOp>(operation)) return verifyAlignedRowExpand(op);
-  if (auto op = dyn_cast<pypto::RowExpandMulOp>(operation)) return verifyAlignedRowExpand(op);
-  if (auto op = dyn_cast<pypto::RowExpandDivOp>(operation)) return verifyAlignedRowExpand(op);
-  if (auto op = dyn_cast<pypto::ColExpandAddOp>(operation)) return verifyAlignedColExpand(op);
-  if (auto op = dyn_cast<pypto::ColExpandSubOp>(operation)) return verifyAlignedColExpand(op);
-  if (auto op = dyn_cast<pypto::ColExpandMulOp>(operation)) return verifyAlignedColExpand(op);
-  if (auto op = dyn_cast<pypto::ColExpandDivOp>(operation)) return verifyAlignedColExpand(op);
-  return success();
+  return llvm::TypeSwitch<Operation *, LogicalResult>(operation)
+    .Case<pypto::RowExpandOp, pypto::RowExpandSubOp, pypto::RowExpandMulOp, pypto::RowExpandDivOp>(
+      [&](auto op) { return verifyAlignedRowExpand(op); })
+    .Case([&](pypto::RowExpandAddOp op) { return verifyAlignedRowExpand(op, singleValidRow); })
+    .Case<pypto::ColExpandOp, pypto::ColExpandAddOp, pypto::ColExpandSubOp, pypto::ColExpandMulOp,
+          pypto::ColExpandDivOp>([&](auto op) { return verifyAlignedColExpand(op); })
+    .Default([](Operation *) { return success(); });
 }
 
 struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
@@ -630,9 +643,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
 
   bool canReassociateBroadcastPrefix(pypto::ReshapeOp view, ArrayRef<int64_t> source, ArrayRef<int64_t> target) {
     auto *producer = view.getSource().getDefiningOp();
-    if (!isa_and_nonnull<pypto::RowExpandAddOp, pypto::RowExpandSubOp, pypto::RowExpandMulOp, pypto::RowExpandDivOp>(
-          producer) ||
-        source.size() == target.size() || !hasSameReshapePrefix(source, target))
+    if (!isRowExpandFamily(producer) || source.size() == target.size() || !hasSameReshapePrefix(source, target))
       return false;
     Value carrierValue = producer->getOperand(0);
     if (carrierValue.getDefiningOp<pypto::TileFullOp>())
@@ -815,8 +826,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
 
   // Broadcast vectors constrain only their non-broadcast axis.
   LogicalResult collectBroadcastConstraints(Operation *op) {
-    StringRef name = op->getName().getStringRef();
-    if (!name.starts_with("pypto.row_expand_") && !name.starts_with("pypto.col_expand_")) return success();
+    if (!isExpandFamily(op)) return success();
     Value carrier = op->getOperand(0), vector = op->getOperand(1), result = op->getResult(0);
     if (failed(equalShapes(ValueRange{carrier, result}))) return failure();
     if (!axes.count(vector) || !axes.count(result)) return success();
@@ -825,7 +835,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       singleRowBroadcasts.insert(op);
       return success();
     }
-    unsigned axis = name.starts_with("pypto.row_") ? 0 : 1;
+    unsigned axis = isRowExpandFamily(op) ? 0 : 1;
     if (axis == 0 && cast<TileType>(vector.getType()).getShape().back() == 1)
       rowBroadcastColumns.push_back(op);
     return join(axes[vector][axis], axes[result][axis]);
@@ -855,6 +865,13 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
              auto xorOp = dyn_cast<pypto::XorOp>(user);
              return xorOp && xorOp.getScratch() == value;
            });
+  }
+
+  // Loads, full tiles and casts seed rounding for their own dtype; a created
+  // tile does so only as an accumulator slot or an xor scratch.
+  static bool seedsRounding(Operation *op) {
+    if (isa<pypto::LoadOp, pypto::TileFullOp, pypto::CastOp>(op)) return true;
+    return isa<pypto::CreateTileOp>(op) && (isAccumulatorSlot(op->getResult(0)) || isXorScratch(op->getResult(0)));
   }
 
   void isolateAccumulatorInitializers() {
@@ -889,9 +906,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       pending.push_back(group);
     }
     for (Operation *op : ops) {
-      if (!isa<pypto::LoadOp, pypto::TileFullOp, pypto::CastOp>(op) &&
-          !(isa<pypto::CreateTileOp>(op) && (isAccumulatorSlot(op->getResult(0)) || isXorScratch(op->getResult(0)))))
-        continue;
+      if (!seedsRounding(op)) continue;
       Value value = op->getResult(0);
       if (!axes.count(value) || axes[value].empty()) continue;
       auto type = cast<pypto::TileType>(value.getType());
@@ -916,13 +931,16 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     }
     // Packing a widened coefficient column transposes it, so its rows
     // become the contiguous axis. Activate row alignment when its width grows.
+    // A pure row_expand keeps the genuine [rows, 1] column, which PTOAS
+    // allocates as a column tile demanding rows * sizeof(dtype) 32-byte
+    // aligned, so its rows align unconditionally.
     for (Operation *broadcast : rowBroadcastColumns) {
       Value column = broadcast->getOperand(1);
       unsigned rows = root(axes[column][0]), cols = root(axes[column][1]);
       int64_t unit = allocationUnit(cast<TileType>(column.getType()).getElementType());
       alignment[rows] = std::max(alignment[rows], unit);
       dependents[cols].push_back(rows);
-      if (bounds[cols] > 1) pending.push_back(rows);
+      if (bounds[cols] > 1 || isa<pypto::RowExpandOp>(broadcast)) pending.push_back(rows);
     }
     propagateAlignedBounds(alignment, dependents, pending);
   }
@@ -1018,9 +1036,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
 
   static bool hasColExpandWindow(OpOperand &use, ArrayRef<int64_t> shape) {
     Operation *expand = use.getOwner();
-    if (use.getOperandNumber() != 0 ||
-        !isa<pypto::ColExpandAddOp, pypto::ColExpandSubOp, pypto::ColExpandMulOp, pypto::ColExpandDivOp>(expand))
-      return false;
+    if (use.getOperandNumber() != 0 || !isColExpandFamily(expand)) return false;
     Value result = expand->getResult(0);
     return llvm::all_of(result.getUsers(), [&](Operation *op) {
       auto view = dyn_cast<pypto::ReshapeOp>(op);
@@ -1206,13 +1222,13 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       if (it == shapes.end()) continue;
       auto type = cast<pypto::TileType>(result.getType());
       if (type.getShape() == ArrayRef<int64_t>(it->second)) continue;
-      if (!isSameShapeOp(op) && !isa<pypto::TransposeOp>(op) && !op->getName().getStringRef().contains("_expand_") &&
+      if (!isSameShapeOp(op) && !isa<pypto::TransposeOp>(op) && !isExpandFamily(op) &&
           llvm::any_of(it->second, [](int64_t dim) { return dim < 0; }))
         return op->emitError("shape alignment requires static allocation bounds");
       if (!isSameShapeOp(op) &&
           !isa<pypto::LoadOp, pypto::TileFullOp, pypto::ReshapeOp, pypto::TransposeOp, pypto::SliceOp,
                pypto::AssembleOp>(op) &&
-          !isAccumulatorSlot(result) && !isXorScratch(result) && !op->getName().getStringRef().contains("_expand_") &&
+          !isAccumulatorSlot(result) && !isXorScratch(result) && !isExpandFamily(op) &&
           !llvm::is_contained(rowReductions, dyn_cast<pypto::ReductionOp>(op)))
         return op->emitError("shape alignment reached an unsupported producer");
       if (failed(checkReshapeUsers(result, type.getShape()))) return failure();
@@ -1414,6 +1430,25 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     slice.erase();
   }
 
+  // A pure row_expand reads its [rows, 1] column as a DN tile, which PTOAS
+  // allocates only for 32-byte aligned rows. A scalar whose source the
+  // alignment does not pad (a splat or a reduction result) leaves one row:
+  // fall back to the zero-carrier addition, whose codegen takes the packed
+  // column.
+  void lowerUnalignedPureRowExpands() {
+    getOperation().walk([&](pypto::RowExpandOp expand) {
+      auto column = cast<TileType>(expand.getRowVec().getType());
+      if (!column.hasStaticShape()) return;
+      int64_t rows = column.getShape().front();
+      if (rows >= 2 && (rows * column.getElementType().getIntOrFloatBitWidth()) % 256 == 0) return;
+      OpBuilder builder(expand);
+      auto lowered = builder.create<pypto::RowExpandAddOp>(expand.getLoc(), expand.getResult().getType(),
+                                                           expand.getTile(), expand.getRowVec());
+      expand.getResult().replaceAllUsesWith(lowered.getResult());
+      expand.erase();
+    });
+  }
+
   void runOnOperation() override {
     shapes.clear();
     axes.clear();
@@ -1460,7 +1495,11 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
       signalPassFailure();
       return;
     }
+    lowerUnalignedPureRowExpands();
     for (Operation *broadcast : rowBroadcastColumns) {
+      // Only the arithmetic members read the packed single-row carrier; a
+      // pure row_expand keeps its [rows, 1] column as is.
+      if (isa<pypto::RowExpandOp>(broadcast)) continue;
       Value coeff = broadcast->getOperand(1);
       auto type = cast<TileType>(coeff.getType());
       auto shape = type.getShape();

@@ -392,23 +392,43 @@ def Pypto_ShrOp : Pypto_BinaryOp<"shr"> { let summary = "Elementwise or scalar r
 // DeduceTileRowExpandType contract: both operands carry at least two
 // dimensions, the row vector's last dimension is one, and the row counts
 // agree.
-class Pypto_RowExpandOp<string mnemonic> : Pypto_Op<mnemonic> {
+class Pypto_RowExpandOpBase<string mnemonic> : Pypto_Op<mnemonic> {
   let arguments = (ins AnyType:$tile, AnyType:$rowVec);
   let results = (outs AnyType:$result);
   let assemblyFormat = "$tile `,` $rowVec attr-dict `:` type($tile) `,` type($rowVec) `to` type($result)";
   let hasVerifier = 1;
 }
 
-def Pypto_RowExpandAddOp : Pypto_RowExpandOp<"row_expand_add"> {
+def Pypto_RowExpandOp : Pypto_RowExpandOpBase<"row_expand"> {
+  let summary = "Row-broadcast expansion (`pl.row_expand`)";
+  let description =
+    [{
+    Syntax:
+
+    ```
+    %r = pypto.row_expand %tile, %rowVec : tile-type, row-type to result-type
+    ```
+
+    Broadcasts the `[rows, 1]` row vector across the tile's columns without
+    any arithmetic: `result[i, j] = rowVec[i, 0]`. Unlike the rest of the
+    family it is a pure broadcast, so a zero carrier is not needed and the
+    runtime demands statically equal row counts on both operands; the result
+    carries the tile's shape. A scalar (single-row) source keeps the
+    `row_expand_add` spelling on a `[1, cols]` carrier, since the runtime
+    allocates the `[rows, 1]` operand as a column tile and PTOAS rejects a
+    `[1, 1]` one.
+    }];
+}
+def Pypto_RowExpandAddOp : Pypto_RowExpandOpBase<"row_expand_add"> {
   let summary = "Row-broadcast addition (`pl.row_expand_add`)";
 }
-def Pypto_RowExpandSubOp : Pypto_RowExpandOp<"row_expand_sub"> {
+def Pypto_RowExpandSubOp : Pypto_RowExpandOpBase<"row_expand_sub"> {
   let summary = "Row-broadcast subtraction (`pl.row_expand_sub`)";
 }
-def Pypto_RowExpandMulOp : Pypto_RowExpandOp<"row_expand_mul"> {
+def Pypto_RowExpandMulOp : Pypto_RowExpandOpBase<"row_expand_mul"> {
   let summary = "Row-broadcast multiplication (`pl.row_expand_mul`)";
 }
-def Pypto_RowExpandDivOp : Pypto_RowExpandOp<"row_expand_div"> {
+def Pypto_RowExpandDivOp : Pypto_RowExpandOpBase<"row_expand_div"> {
   let summary = "Row-broadcast division (`pl.row_expand_div`)";
 }
 
@@ -418,23 +438,40 @@ def Pypto_RowExpandDivOp : Pypto_RowExpandOp<"row_expand_div"> {
 // DeduceTileColExpandType contract: both operands carry at least two
 // dimensions (the last two drive the broadcast), the column vector's
 // second-to-last dimension is one, and the column counts agree.
-class Pypto_ColExpandOp<string mnemonic> : Pypto_Op<mnemonic> {
+class Pypto_ColExpandOpBase<string mnemonic> : Pypto_Op<mnemonic> {
   let arguments = (ins AnyType:$tile, AnyType:$colVec);
   let results = (outs AnyType:$result);
   let assemblyFormat = "$tile `,` $colVec attr-dict `:` type($tile) `,` type($colVec) `to` type($result)";
   let hasVerifier = 1;
 }
 
-def Pypto_ColExpandAddOp : Pypto_ColExpandOp<"col_expand_add"> {
+def Pypto_ColExpandOp : Pypto_ColExpandOpBase<"col_expand"> {
+  let summary = "Column-broadcast expansion (`pl.col_expand`)";
+  let description =
+    [{
+    Syntax:
+
+    ```
+    %r = pypto.col_expand %tile, %colVec : tile-type, col-type to result-type
+    ```
+
+    Broadcasts the `[1, cols]` column vector across the tile's rows without
+    any arithmetic: `result[i, j] = colVec[0, j]`. The pure twin of
+    `pypto.row_expand`: the runtime demands statically equal column counts
+    and the result carries the tile's shape; a scalar (single-column) source
+    keeps the `col_expand_add` spelling.
+    }];
+}
+def Pypto_ColExpandAddOp : Pypto_ColExpandOpBase<"col_expand_add"> {
   let summary = "Column-broadcast addition (`pl.col_expand_add`)";
 }
-def Pypto_ColExpandSubOp : Pypto_ColExpandOp<"col_expand_sub"> {
+def Pypto_ColExpandSubOp : Pypto_ColExpandOpBase<"col_expand_sub"> {
   let summary = "Column-broadcast subtraction (`pl.col_expand_sub`)";
 }
-def Pypto_ColExpandMulOp : Pypto_ColExpandOp<"col_expand_mul"> {
+def Pypto_ColExpandMulOp : Pypto_ColExpandOpBase<"col_expand_mul"> {
   let summary = "Column-broadcast multiplication (`pl.col_expand_mul`)";
 }
-def Pypto_ColExpandDivOp : Pypto_ColExpandOp<"col_expand_div"> {
+def Pypto_ColExpandDivOp : Pypto_ColExpandOpBase<"col_expand_div"> {
   let summary = "Column-broadcast division (`pl.col_expand_div`)";
 }
 
