@@ -645,8 +645,9 @@ static AllocationShape computeTileAllocationShape(Value v, unsigned depth) {
     // when the load padded 139 to whole 32-byte rows).
     return extentListAllocationShape(v, reshape.getExtents());
   }
-  if (isa<pypto::RowExpandAddOp, pypto::RowExpandSubOp, pypto::RowExpandMulOp, pypto::RowExpandDivOp,
-          pypto::ColExpandAddOp, pypto::ColExpandSubOp, pypto::ColExpandMulOp, pypto::ColExpandDivOp>(def)) {
+  if (isa<pypto::RowExpandOp, pypto::RowExpandAddOp, pypto::RowExpandSubOp, pypto::RowExpandMulOp,
+          pypto::RowExpandDivOp, pypto::ColExpandOp, pypto::ColExpandAddOp, pypto::ColExpandSubOp,
+          pypto::ColExpandMulOp, pypto::ColExpandDivOp>(def)) {
     // The runtime broadcasts the vector onto the tile, so an expand's
     // result keeps the tile operand's allocation.
     return tileAllocationShape(def->getOperand(0), depth + 1);
@@ -1069,8 +1070,8 @@ static std::optional<SmallVector<Value>> tileValidExtents(Value tile, unsigned d
   if (isa<pypto::AddOp, pypto::SubOp, pypto::MulOp, pypto::DivOp, pypto::FmodOp, pypto::MaximumOp, pypto::MinimumOp,
           pypto::MaximumsOp, pypto::MinimumsOp, pypto::AndOp, pypto::OrOp, pypto::XorOp, pypto::ShlOp, pypto::ShrOp,
           pypto::AbsOp, pypto::ExpOp, pypto::LogOp, pypto::SqrtOp, pypto::RsqrtOp, pypto::RecipOp, pypto::NegOp,
-          pypto::SinOp, pypto::CosOp, pypto::CastOp, pypto::RowExpandAddOp, pypto::RowExpandSubOp,
-          pypto::RowExpandMulOp, pypto::RowExpandDivOp>(def)) {
+          pypto::SinOp, pypto::CosOp, pypto::CastOp, pypto::RowExpandOp, pypto::RowExpandAddOp,
+          pypto::RowExpandSubOp, pypto::RowExpandMulOp, pypto::RowExpandDivOp>(def)) {
     for (Value operand : def->getOperands()) {
       if (isa<pypto::TileType>(operand.getType())) {
         return tileValidExtents(operand, depth + 1);
@@ -1539,6 +1540,43 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
     return false;
   }
 
+  /// The source axis a read keeps in its collapsed 1-D view; `singleton`
+  /// marks an all-singleton source whose single element is addressed by 0.
+  struct CollapsedSource {
+    bool singleton = false;
+    unsigned keepAxis = 0;
+  };
+
+  /// A single-element read of an N-D kernel parameter ending in a unit
+  /// dimension goes through the parameter's collapsed 1-D view when all
+  /// indices but the kept axis are constant zero. Returns nullopt when the
+  /// read keeps its N-D source.
+  static std::optional<CollapsedSource> collapsedSourceOf(TransferReadOp op, ShapedType sourceType,
+                                                          ShapedType shaped) {
+    bool singleElement = llvm::all_of(shaped.getShape(), [](int64_t dim) { return dim == 1; });
+    ArrayRef<int64_t> shape = sourceType.getShape();
+    if (!isa<BlockArgument>(op.getSource()) || shape.size() <= 1 || shape.back() != 1 || !singleElement) {
+      return std::nullopt;
+    }
+    auto nonUnit = llvm::find_if(shape, [](int64_t dim) { return dim != 1; });
+    if (nonUnit == shape.end()) {
+      // Every in-bounds index of an all-singleton source is zero.
+      return CollapsedSource{true, 0};
+    }
+    auto nonUnitCount = llvm::count_if(shape, [](int64_t dim) { return dim != 1; });
+    if (nonUnitCount != 1) {
+      return std::nullopt;
+    }
+    unsigned keepAxis = static_cast<unsigned>(std::distance(shape.begin(), nonUnit));
+    bool zeroElsewhere = llvm::all_of(llvm::enumerate(op.getIndices()), [&](auto pair) {
+      return pair.index() == keepAxis || matchPattern(pair.value(), m_Zero());
+    });
+    if (!zeroElsewhere) {
+      return std::nullopt;
+    }
+    return CollapsedSource{false, keepAxis};
+  }
+
   LogicalResult rewriteStaticRead(TransferReadOp op, ShapedType shaped,
                                   ConversionPatternRewriter &rewriter) const {
     auto sourceType = cast<ShapedType>(op.getSource().getType());
@@ -1552,20 +1590,24 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
     auto tileType = [&](ArrayRef<int64_t> shape) {
       return pypto::TileType::get(rewriter.getContext(), shaped.getElementType(), shape);
     };
-    // An N-D all-singleton source (e.g. a [1, 1] scalar input) is read through
-    // its collapsed 1-D view: inside an InCore function `pypto.load` rejects a
-    // RowMajor tile read from an N-D GlobalTensor with a non-ND layout (the
-    // pto-isa tload static assert "Src and dst layout must be same"), while
-    // the 1-D form is accepted. The tile is reshaped back to the read's
-    // original shape so consumers are unaffected.
-    bool singletonSource = isa<BlockArgument>(op.getSource()) && sourceRank > 1 &&
-                           llvm::all_of(sourceType.getShape(), [](int64_t dim) { return dim == 1; });
+    // A single-element read from an N-D kernel parameter ending in a unit
+    // dimension with at most one other non-unit dimension (an all-singleton
+    // [1, 1] scalar input, or a [40, 1] column holding one scalar per row) is
+    // read through the parameter's collapsed 1-D view: ptoas gives such a
+    // column-shaped tensor a DN layout and the pto-isa tload static assert
+    // "Src and dst layout must be same" then rejects the RowMajor tile of the
+    // N-D load, while the 1-D view is an ND tensor. The tile is reshaped back
+    // to the read's original shape so consumers are unaffected.
+    std::optional<CollapsedSource> collapsed = collapsedSourceOf(op, sourceType, shaped);
     Value source = mapped(rewriter, op.getSource());
     SmallVector<Value> indices = mapped(rewriter, op.getIndices());
     SmallVector<int64_t> loadShape(sourceRank, 1);
-    if (singletonSource) {
-      source = viewZeroDimTransferBuffer(rewriter, loc, cast<BlockArgument>(op.getSource()), {1});
-      indices.assign(1, rewriter.create<arith::ConstantIndexOp>(loc, 0));
+    if (collapsed) {
+      source = viewZeroDimTransferBuffer(rewriter, loc, cast<BlockArgument>(op.getSource()),
+                                         {sourceType.getShape()[collapsed->keepAxis]});
+      // An all-singleton source has a single element, addressed by index 0.
+      indices.assign(1, collapsed->singleton ? rewriter.create<arith::ConstantIndexOp>(loc, 0)
+                                             : indices[collapsed->keepAxis]);
       loadShape.assign(1, 1);
     } else {
       for (auto [axis, sourceAxis] : llvm::enumerate(projection)) {
@@ -1574,7 +1616,7 @@ class TransferReadPattern : public OpConversionPattern<TransferReadOp> {
     }
     Value load = rewriter.create<pypto::LoadOp>(loc, tileType(loadShape), source, indices, ValueRange{},
                                                 ValueRange{});
-    if (!singletonSource &&
+    if (!collapsed &&
         (sourceRank == tileRank || (sourceRank == 1 && tileRank == 0) ||
          (sourceRank == 2 && tileRank == 1 && projection.front() == 1 && feedsRowReduction(op)))) {
       rewriter.replaceOp(op, load);
@@ -2303,6 +2345,22 @@ static LogicalResult classifyDroppedAxes(npuvector::NPUVectorType srcType, Shape
   return success();
 }
 
+/// The pure `pypto.row_expand`/`pypto.col_expand` broadcast a vector without
+/// any arithmetic, so a lift whose vector already spans several statically
+/// known rows/columns needs no zero carrier. A single-row (scalar) vector
+/// keeps the `expand_add` spelling: the pure ops demand statically equal
+/// counts, and PTOAS rejects the `[1, 1]` column tile the runtime would
+/// allocate for a scalar row vector.
+static bool isMultiRowVector(Type type) {
+  auto tile = dyn_cast<pypto::TileType>(type);
+  return tile && tile.hasStaticShape() && tile.getRank() == 2 && tile.getShape().front() > 1;
+}
+
+static bool isMultiColumnVector(Type type) {
+  auto tile = dyn_cast<pypto::TileType>(type);
+  return tile && tile.hasStaticShape() && tile.getRank() == 2 && tile.getShape().back() > 1;
+}
+
 /// The outbound reshape of a row expand targets a rank-N destination, but
 /// the flat carrier keeps one extent per rank-2 axis: `pypto.reshape`
 /// takes one extent and one valid bound per result dimension. The leading
@@ -2391,7 +2449,7 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
   // so the outbound reshape conserves elements across types; the
   // 32B-aligned allocation rides in `tile_full`'s extents operands,
   // which the emitpy lowering forwards verbatim as the `pl.tile.full`
-  // shape list. `RowExpandAdd` keeps the carrier's type, so the
+  // shape list. Either expand keeps the carrier's type, so the
   // expanded tile carries the same valid/alloc split.
   SmallVector<int64_t> carrierFlatShape = vecFlatShape;
   carrierFlatShape.back() = dynamicCols ? ShapedType::kDynamic : destShape.back();
@@ -2406,7 +2464,11 @@ static Value rowExpandOntoCarrier(ShapedType shapedResult, Location loc, StringR
       rewriter.getStringAttr(zero), mapped(rewriter, ValueRange(carrierFlatBounds)), rewriter)
       .getResult();
   auto carrierType = carrier.getType();
-  Value expanded = rewriter.create<pypto::RowExpandAddOp>(loc, carrierType, carrier, vecFlat).getResult();
+  // A statically multi-row vector broadcasts purely; a dynamic or scalar
+  // one keeps the zero-carrier addition.
+  Value expanded = isMultiRowVector(vecFlat.getType())
+                       ? rewriter.create<pypto::RowExpandOp>(loc, carrierType, carrier, vecFlat).getResult()
+                       : rewriter.create<pypto::RowExpandAddOp>(loc, carrierType, carrier, vecFlat).getResult();
   SmallVector<Value> resultExtents;
   SmallVector<Value> resultValid;
   if (!dynamicRows && !dynamicCols) {
@@ -2460,10 +2522,16 @@ static Value liftDroppedAxis(ShapedType shapedResult, Location loc, StringRef ze
       createTileFull(loc, pyptoExtentType(expandType, ValueRange(targetBounds)), rewriter.getStringAttr(zero),
                             mapped(rewriter, ValueRange(targetBounds)), rewriter)
         .getResult();
+    Value vector = mapped(rewriter, cur);
+    bool rowLift = dropped + 1 == rank;
     Value expanded =
-      dropped + 1 == rank
-        ? rewriter.create<pypto::RowExpandAddOp>(loc, carrier.getType(), carrier, mapped(rewriter, cur)).getResult()
-        : rewriter.create<pypto::ColExpandAddOp>(loc, carrier.getType(), carrier, mapped(rewriter, cur)).getResult();
+        rowLift
+            ? (isMultiRowVector(vector.getType())
+                   ? rewriter.create<pypto::RowExpandOp>(loc, carrier.getType(), carrier, vector).getResult()
+                   : rewriter.create<pypto::RowExpandAddOp>(loc, carrier.getType(), carrier, vector).getResult())
+            : (isMultiColumnVector(vector.getType())
+                   ? rewriter.create<pypto::ColExpandOp>(loc, carrier.getType(), carrier, vector).getResult()
+                   : rewriter.create<pypto::ColExpandAddOp>(loc, carrier.getType(), carrier, vector).getResult());
     if (expandType != shapedResult.clone(targetShape)) {
       expanded = rewriter.create<pypto::ReinterpretViewOp>(loc, pyptoType(shapedResult.clone(targetShape)), expanded)
                    .getResult();
@@ -2882,7 +2950,20 @@ static Value expandSingletonToVector(Value source, npuvector::BroadcastOp op, in
     source = rewriter.create<pypto::SliceOp>(loc, singleton, source, rewriter.getDenseI64ArrayAttr({1, 1}),
                                              ValueRange{zero, zero}, DenseI64ArrayAttr{});
   }
-  Value expanded = rewriter.create<pypto::RowExpandAddOp>(loc, rowType, carrier, source);
+  // A singleton onto one row is the pure row_expand. The column gains its
+  // allocation rows during alignment (the scalar's load is padded to the
+  // 32-byte unit), which drags the carrier along through the pure op's
+  // equal-row-count rule; the first-row slice below crops the valid row back
+  // for the consumers. Without that slice the grown tile would reach the
+  // consumers, so the shared norm keeps the zero-carrier addition. The
+  // carrier and the result each grow to `unit * cols` elements, so a wide
+  // row would spend the Unified Buffer on padding rows: it keeps the
+  // addition, whose packed column needs no growth.
+  int64_t elementBits = tile.getElementType().getIntOrFloatBitWidth();
+  int64_t grownBytes = akg::pto::allocationUnit(tile.getElementType()) * cols * (elementBits + 7) / 8;
+  bool pureExpand = preserveFirstRow && grownBytes <= 32 * 1024;
+  Value expanded = pureExpand ? rewriter.create<pypto::RowExpandOp>(loc, rowType, carrier, source).getResult()
+                              : rewriter.create<pypto::RowExpandAddOp>(loc, rowType, carrier, source).getResult();
   auto result = pypto::TileType::get(rewriter.getContext(), tile.getElementType(), {allocated});
   if (preserveFirstRow) {
     Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
@@ -2958,7 +3039,11 @@ static Value expandOntoCarrier(Location loc, bool rowLift, Type extentType, Type
       carrier = createReshape(rewriter, loc, extentType, carrier, mapped(rewriter, extents),
                               mapped(rewriter, carrierValid));
     }
-    result = rewriter.create<pypto::RowExpandAddOp>(loc, resultTileType, carrier, vec).getResult();
+    // A per-row vector is a pure broadcast; a scalar one keeps the
+    // zero-carrier addition.
+    result = isMultiRowVector(vec.getType())
+                 ? rewriter.create<pypto::RowExpandOp>(loc, resultTileType, carrier, vec).getResult()
+                 : rewriter.create<pypto::RowExpandAddOp>(loc, resultTileType, carrier, vec).getResult();
   } else {
     // Column expand mirrors that with one asymmetry: its codegen cannot
     // read a pto.subview operand and materializes one into a pto.textract,
@@ -2968,7 +3053,9 @@ static Value expandOntoCarrier(Location loc, bool rowLift, Type extentType, Type
     // just carry replicated columns) and re-view the expand's fresh
     // result instead: consumers outside the tcolexpand family read
     // subview SSAs natively.
-    result = rewriter.create<pypto::ColExpandAddOp>(loc, resultTileType, carrier, vec).getResult();
+    result = isMultiColumnVector(vec.getType())
+                 ? rewriter.create<pypto::ColExpandOp>(loc, resultTileType, carrier, vec).getResult()
+                 : rewriter.create<pypto::ColExpandAddOp>(loc, resultTileType, carrier, vec).getResult();
     if (!carrierValid.empty()) {
       result = createReshape(rewriter, loc, extentType, result, mapped(rewriter, extents),
                              mapped(rewriter, carrierValid));

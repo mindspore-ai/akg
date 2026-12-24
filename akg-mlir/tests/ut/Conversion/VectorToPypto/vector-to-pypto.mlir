@@ -888,7 +888,7 @@ func.func @test_mapped_cmp_select(%arg0 : memref<10xi64>, %arg1 : memref<10xi8>,
   // PYPTO: %[[WIDE:.*]] = pypto.cast %[[SELECTED]] : !pypto.tile<i32, [10]> to !pypto.tile<i64, [10]>
   // PYPTO: %[[DATA:.*]] = pypto.load %arg4[{{.*}}] : memref<2x32xf32> -> !pypto.tile<f32, [2, 32]>
   // PYPTO: %[[CARRIER:.*]] = pypto.tile_full "0.0" : !pypto.tile<f32, [2, 32]>
-  // PYPTO: %[[EXPANDED:.*]] = pypto.col_expand_add %[[CARRIER]], {{.*}} to !pypto.tile<f32, [2, 32]>
+  // PYPTO: %[[EXPANDED:.*]] = pypto.col_expand %[[CARRIER]], {{.*}} to !pypto.tile<f32, [2, 32]>
   // PYPTO: %[[LIFTED:.*]] = pypto.reshape %[[EXPANDED]]{{.*}} valid[{{.*}}] : !pypto.tile<f32, [2, 32]> to !pypto.tile<f32, [2, 32]>
   // PYPTO: %[[COLUMN_MASK:.*]] = pypto.cmp {{ *}}eq, %[[LIFTED]], {{.*}} -> !pypto.tile<i1, [2, 32]>
   // PYPTO: %[[LANES:.*]] = pypto.select %[[COLUMN_MASK]],
@@ -898,6 +898,8 @@ func.func @test_mapped_cmp_select(%arg0 : memref<10xi64>, %arg1 : memref<10xi8>,
   // CHECK-LABEL: func.func @test_mapped_cmp_select(
   // CHECK: emitpy.call_opaque "pl.cast"{{.*}} -> !emitpy.opaque<"pl.Tile{{\[\[10\], pl\.INT64\]}}">
   // CHECK: emitpy.call_opaque "pl.store"({{.*}}, %arg2)
+  // CHECK: emitpy.call_opaque "pl.col_expand"({{.*}}, {{.*}}) -> !emitpy.opaque<"pl.Tile{{\[\[2, 32\], pl\.FP32\]}}">
+  // CHECK-NOT: "pl.col_expand_add"
   // CHECK: %[[COLUMN_SELECT:.*]] = emitpy.call_opaque "pl.tile.select"{{.*}} -> !emitpy.opaque<"pl.Tile{{\[\[2, 32\], pl\.FP32\]}}">
   // CHECK: emitpy.call_opaque "pl.store"(%[[COLUMN_SELECT]], %arg5)
 
@@ -1114,7 +1116,7 @@ func.func @test_dynamic_cmp_mask_row_lift(%arg0: memref<2048xi8>, %arg1: memref<
   // PYPTO: %[[ROW:[0-9]+]] = pypto.reshape %[[LANES]]{{.*}} : !pypto.tile<f16, [32]> to !pypto.tile<f16, [32, 1]>
   // PYPTO: %[[CARRIER:[0-9]+]] = pypto.tile_full "0.0" extents[{{.*}}] : !pypto.tile<f16, [32, 512]>
   // PYPTO: pypto.reshape %[[CARRIER]]{{.*}} valid[{{.*}}] : !pypto.tile<f16, [32, 512]> to !pypto.tile<f16, [32, 512]>
-  // PYPTO: %[[LIFTED:[0-9]+]] = pypto.row_expand_add {{.*}}, %[[ROW]] : !pypto.tile<f16, [32, 512]>, !pypto.tile<f16, [32, 1]> to !pypto.tile<f16, [32, 512]>
+  // PYPTO: %[[LIFTED:[0-9]+]] = pypto.row_expand {{.*}}, %[[ROW]] : !pypto.tile<f16, [32, 512]>, !pypto.tile<f16, [32, 1]> to !pypto.tile<f16, [32, 512]>
   // PYPTO: %[[NARROW:[0-9]+]] = pypto.cast %[[LIFTED]]{{.*}} : !pypto.tile<f16, [32, 512]> to !pypto.tile<i8, [32, 512]>
   // PYPTO: %[[MASK:[0-9]+]] = pypto.cmp ne, %[[NARROW]], {{.*}} -> !pypto.tile<i1, [32, 512]>
   // PYPTO: pypto.select %[[MASK]], {{.*}} : !pypto.tile<i1, [32, 512]>, !pypto.tile<f32, [32, 512]>, f32 to !pypto.tile<f32, [32, 512]>
@@ -1123,7 +1125,7 @@ func.func @test_dynamic_cmp_mask_row_lift(%arg0: memref<2048xi8>, %arg1: memref<
   // CHECK-DAG: %[[LANES:[0-9]+]] = emitpy.call_opaque "pl.cast"({{.*}}) {{.*}}"pl.FP16"
   // CHECK-DAG: %[[ROW:[0-9]+]] = emitpy.call_opaque "pl.reshape"(%[[LANES]]) {{.*}}"[32, 1]"
   // CHECK-DAG: %[[CARRIER:[0-9]+]] = emitpy.call_opaque "pl.tile.full"() {{.*}}"pl.FP16"
-  // CHECK: %[[LIFTED:[0-9]+]] = emitpy.call_opaque "pl.row_expand_add"({{.*}}, %[[ROW]])
+  // CHECK: %[[LIFTED:[0-9]+]] = emitpy.call_opaque "pl.row_expand"({{.*}}, %[[ROW]])
   // CHECK: %[[NARROW:[0-9]+]] = emitpy.call_opaque "pl.cast"(%[[LIFTED]]) {{.*}}"pl.INT8"
   // CHECK: %[[MASK:[0-9]+]] = emitpy.call_opaque "pl.tile.cmps"(%[[NARROW]])
   // CHECK: emitpy.call_opaque "pl.tile.select"(%[[MASK]],
@@ -1217,5 +1219,65 @@ func.func @test_dynamic_and_rank_one_store(%arg0: memref<2048xi8>, %arg1: memref
   %splat = npuvector.broadcast %scale[%n] [%c64] : i32 to !npuvector<?xi32>
   %scaled = arith.muli %masked, %splat : !npuvector<?xi32>
   npuvector.transfer_write %scaled, %arg2[%c0] : !npuvector<?xi32>, memref<2048xi32>
+  return
+}
+
+// -----
+// A scalar read from a [40, 1] column parameter (one scalar per row) goes
+// through the parameter's collapsed 1-D view: ptoas gives the column a DN
+// layout and the pto-isa tload static assert rejects the RowMajor tile of the
+// 2-D load on the board, while the 1-D view is an ND tensor.
+func.func @test_load_scalar_from_column_parameter(%arg0 : memref<40x1xi32>, %arg1 : memref<32xi32>) {
+  // CHECK-LABEL: func.func @test_load_scalar_from_column_parameter(
+  // PYPTO-LABEL: func.func @test_load_scalar_from_column_parameter(
+  // PYPTO: %[[VIEW:.*]] = pypto.reshape %arg0 : memref<40x1xi32> to memref<40xi32>
+  // PYPTO: %[[SCALAR:.*]] = pypto.load %[[VIEW]][%{{.*}}] : memref<40xi32> -> !pypto.tile<i32, [1]>
+  // PYPTO: pypto.row_expand {{.*}} : !pypto.tile<i32, [1, 32]>, !pypto.tile<i32, [1, 1]> to !pypto.tile<i32, [1, 32]>
+  // PYPTO-NOT: pypto.load {{.*}}memref<40x1xi32>
+  // PYPTO-NOT: pypto.load {{.*}}!pypto.tile<i32, [1, 1]>
+
+  %c0 = arith.constant 0 : index
+  %row = arith.constant 3 : index
+  %pad = arith.constant 0 : i32
+  %v = npuvector.transfer_read %arg1[%c0], %pad : memref<32xi32>, !npuvector<32xi32>
+  %s = npuvector.transfer_read %arg0[%row, %c0], %pad : memref<40x1xi32>, !npuvector.i32
+  %b = npuvector.broadcast %s : !npuvector.i32 to !npuvector<32xi32>
+  %r = arith.addi %b, %v : !npuvector<32xi32>
+  npuvector.transfer_write %r, %arg1[%c0] : !npuvector<32xi32>, memref<32xi32>
+  return
+}
+
+// -----
+
+// A rank-0 tile broadcast onto a vector is the pure row broadcast: the
+// singleton is re-viewed as a [1, 1] column and expanded onto a zero carrier
+// of one row, and the first-row slice crops the result back to the vector.
+// pypto-align-shape then grows the carrier and the column to the column's
+// aligned row count together, which the pure broadcast's equal-row rule
+// demands.
+
+func.func @test_rank0_tile_broadcast(%arg0: memref<1xi64>, %arg1: memref<8xi8>) {
+  // CHECK-LABEL: func.func @test_rank0_tile_broadcast(
+  // CHECK: emitpy.call_opaque "pl.row_expand"({{.*}}, {{.*}}) : (!emitpy.opaque<"pl.Tile{{\[}}[1, 8], pl.INT8{{\]}}">, !emitpy.opaque<"pl.Tile{{\[}}[1, 1], pl.INT8{{\]}}">) -> !emitpy.opaque<"pl.Tile{{\[}}[1, 8], pl.INT8{{\]}}">
+  // CHECK-NOT: "pl.row_expand_add"
+
+  // PYPTO-LABEL: func.func @test_rank0_tile_broadcast(
+  // PYPTO: %[[SCALAR:.*]] = pypto.load {{.*}} -> !pypto.tile<i64, [1]>
+  // PYPTO: %[[NARROW:.*]] = pypto.cast %[[SCALAR]]{{.*}} : !pypto.tile<i64, [1]> to !pypto.tile<i8, [1]>
+  // PYPTO-DAG: %[[CARRIER:.*]] = pypto.tile_full "0" : !pypto.tile<i8, [1, 8]>
+  // PYPTO-DAG: %[[COLUMN:.*]] = pypto.reshape %[[NARROW]] : !pypto.tile<i8, [1]> to !pypto.tile<i8, [1, 1]>
+  // PYPTO: %[[EXPANDED:.*]] = pypto.row_expand %[[CARRIER]], %[[COLUMN]] : !pypto.tile<i8, [1, 8]>, !pypto.tile<i8, [1, 1]> to !pypto.tile<i8, [1, 8]>
+  // PYPTO: %[[ROW:.*]] = pypto.slice %[[EXPANDED]][{{.*}}], [1, 8] : !pypto.tile<i8, [1, 8]> to !pypto.tile<i8, [1, 8]>
+  // PYPTO: %[[VECTOR:.*]] = pypto.reshape %[[ROW]] : !pypto.tile<i8, [1, 8]> to !pypto.tile<i8, [8]>
+  // PYPTO: pypto.store %[[VECTOR]], {{.*}} : !pypto.tile<i8, [8]>, memref<8xi8>
+  // PYPTO-NOT: pypto.row_expand_add
+
+  %c0_i64 = arith.constant 0 : i64
+  %c0 = arith.constant 0 : index
+  %collapse = memref.collapse_shape %arg0 [] : memref<1xi64> into memref<i64>
+  %scalar = npuvector.transfer_read %collapse[], %c0_i64 : memref<i64>, !npuvector.i64
+  %narrow = npuvector.trunci %scalar : !npuvector.i64 to !npuvector.i8
+  %vector = npuvector.broadcast %narrow : !npuvector.i8 to !npuvector<8xi8>
+  npuvector.transfer_write %vector, %arg1[%c0] : !npuvector<8xi8>, memref<8xi8>
   return
 }

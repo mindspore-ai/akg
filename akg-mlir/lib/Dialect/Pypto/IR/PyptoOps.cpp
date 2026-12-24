@@ -314,6 +314,30 @@ LogicalResult RowExpandSubOp::verify() { return verifyRowExpand(*this); }
 LogicalResult RowExpandMulOp::verify() { return verifyRowExpand(*this); }
 LogicalResult RowExpandDivOp::verify() { return verifyRowExpand(*this); }
 
+// The pure broadcast demands statically equal row counts and a result shaped
+// like the tile; both are CHECKed by the runtime's DeduceTileRowExpandType.
+LogicalResult RowExpandOp::verify() {
+  if (failed(verifyRowExpand(*this))) {
+    return failure();
+  }
+  std::optional<SmallVector<int64_t>> tileShape = getShapeIfKnown(getTile().getType());
+  std::optional<SmallVector<int64_t>> rowShape = getShapeIfKnown(getRowVec().getType());
+  if (tileShape && rowShape) {
+    int64_t tileRows = (*tileShape)[tileShape->size() - 2];
+    int64_t rowRows = (*rowShape)[rowShape->size() - 2];
+    if (tileRows != rowRows) {
+      return emitOpError("pure row broadcast requires equal row counts: tile has ")
+             << tileRows << " rows, row vector has " << rowRows;
+    }
+  }
+  std::optional<SmallVector<int64_t>> resultShape = getShapeIfKnown(getResult().getType());
+  if (tileShape && resultShape && *tileShape != *resultShape) {
+    return emitOpError("result must carry the tile's shape ") << shapeToString(*tileShape) << ", got "
+                                                             << shapeToString(*resultShape);
+  }
+  return success();
+}
+
 // Shared verifier for the col_expand family, mirroring the runtime's
 // DeduceTileColExpandType contract: both operands carry at least two
 // dimensions (the last two drive the broadcast), the column vector's
@@ -346,6 +370,26 @@ LogicalResult ColExpandAddOp::verify() { return verifyColExpand(*this); }
 LogicalResult ColExpandSubOp::verify() { return verifyColExpand(*this); }
 LogicalResult ColExpandMulOp::verify() { return verifyColExpand(*this); }
 LogicalResult ColExpandDivOp::verify() { return verifyColExpand(*this); }
+
+// The pure column broadcast mirrors `RowExpandOp`: statically equal column
+// counts and a result shaped like the tile.
+LogicalResult ColExpandOp::verify() {
+  if (failed(verifyColExpand(*this))) {
+    return failure();
+  }
+  std::optional<SmallVector<int64_t>> tileShape = getShapeIfKnown(getTile().getType());
+  std::optional<SmallVector<int64_t>> colShape = getShapeIfKnown(getColVec().getType());
+  if (tileShape && colShape && tileShape->back() != colShape->back()) {
+    return emitOpError("pure column broadcast requires equal column counts: tile has ")
+             << tileShape->back() << " columns, column vector has " << colShape->back();
+  }
+  std::optional<SmallVector<int64_t>> resultShape = getShapeIfKnown(getResult().getType());
+  if (tileShape && resultShape && *tileShape != *resultShape) {
+    return emitOpError("result must carry the tile's shape ") << shapeToString(*tileShape) << ", got "
+                                                             << shapeToString(*resultShape);
+  }
+  return success();
+}
 
 //===----------------------------------------------------------------------===//
 // E. Elementwise unary ops
