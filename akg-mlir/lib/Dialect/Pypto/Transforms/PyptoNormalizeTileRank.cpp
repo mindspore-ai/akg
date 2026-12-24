@@ -129,35 +129,54 @@ static Type flattenDestinationType(Type type) {
   return {};
 }
 
+// A tile whose leading axes are all unit dims addresses a single row of its
+// buffer; the extra axes only restore the source rank (rank-reduced accesses).
+static bool hasLeadingUnitAxes(TileType tile) {
+  return tile.getRank() > 2 && llvm::all_of(tile.getShape().drop_back(), [](int64_t dim) { return dim == 1; });
+}
+
 static bool isColumnTileForHighRankDestination(TileType tile, ShapedType destination) {
   return tile.getRank() == 2 && tile.getShape()[1] == 1 && destination.getRank() > 2;
+}
+
+// Views a >2-D buffer as the row-major [R0*...*Rn-1, N] shape its single-row
+// accesses address. The view sits next to the buffer's definition so a tensor
+// reshape never lands inside the spmd scope, where it would be a tile op.
+static Value flattenBufferView(Operation *user, Value buffer, Type flattenedType) {
+  OpBuilder builder(user);
+  if (Operation *definition = buffer.getDefiningOp()) {
+    builder.setInsertionPointAfter(definition);
+  } else if (auto func = user->getParentOfType<func::FuncOp>()) {
+    builder.setInsertionPointToStart(&func.getBody().front());
+  }
+  return builder.create<pypto::ReshapeOp>(user->getLoc(), flattenedType, buffer, ValueRange{}, ValueRange{})
+      .getResult();
+}
+
+// Collapses the leading offsets of a >2-D access into the row index of the
+// buffer's flattened view: i0*R1*...*Rn-1 + ... + i(n-1).
+static Value linearizeLeadingOffsets(OpBuilder &builder, Location loc, ValueRange offsets,
+                                     ArrayRef<int64_t> shape) {
+  Value linear = builder.create<arith::ConstantIndexOp>(loc, 0);
+  for (size_t i = 0; i + 1 < shape.size(); ++i) {
+    if (i != 0) {
+      linear = builder.create<arith::MulIOp>(loc, linear, builder.create<arith::ConstantIndexOp>(loc, shape[i]));
+    }
+    linear = builder.create<arith::AddIOp>(loc, linear, offsets[i]);
+  }
+  return linear;
 }
 
 static void flattenStoreDestination(pypto::StoreOp store, OpBuilder &builder, Value &destination,
                                     SmallVectorImpl<Value> &offsets, ShapedType destinationShape,
                                     Type destinationType) {
-  OpBuilder destinationBuilder(store);
-  if (Operation *definition = destination.getDefiningOp()) {
-    destinationBuilder.setInsertionPointAfter(definition);
-  } else if (auto func = store->getParentOfType<func::FuncOp>()) {
-    destinationBuilder.setInsertionPointToStart(&func.getBody().front());
-  }
-  destination = destinationBuilder
-                  .create<pypto::ReshapeOp>(store.getLoc(), destinationType, destination, ValueRange{}, ValueRange{})
-                  .getResult();
+  destination = flattenBufferView(store, destination, destinationType);
 
-  SmallVector<Value> flattenedOffsets;
-  Value linear = builder.create<arith::ConstantIndexOp>(store.getLoc(), 0);
-  for (int64_t i = 0; i < destinationShape.getRank() - 1; ++i) {
-    if (i != 0) {
-      Value dim = builder.create<arith::ConstantIndexOp>(store.getLoc(), destinationShape.getShape()[i]);
-      linear = builder.create<arith::MulIOp>(store.getLoc(), linear, dim);
-    }
-    linear = builder.create<arith::AddIOp>(store.getLoc(), linear, offsets[i]);
-  }
-  flattenedOffsets.push_back(linear);
-  flattenedOffsets.push_back(offsets.back());
-  offsets = std::move(flattenedOffsets);
+  Value row = linearizeLeadingOffsets(builder, store.getLoc(), offsets, destinationShape.getShape());
+  Value last = offsets.back();
+  offsets.clear();
+  offsets.push_back(row);
+  offsets.push_back(last);
 }
 
 static Value normalizeStoreValue(pypto::StoreOp store, OpBuilder &builder, TileType tile, ShapedType destinationShape,
@@ -187,15 +206,72 @@ static Value normalizeStoreValue(pypto::StoreOp store, OpBuilder &builder, TileT
   return value;
 }
 
+// A read of one row of a >2-D buffer carries the source rank on its tile as
+// leading unit axes ([1, ..., 1, N]), a shape no 2-D op accepts. Address the
+// buffer's flattened view instead so the tile is [1, N] from the start; the
+// per-dimension allocation bounds and valid extents drop the unit axes too.
+static void normalizeLoad(pypto::LoadOp load) {
+  auto tile = dyn_cast<TileType>(load.getResult().getType());
+  auto source = dyn_cast<ShapedType>(load.getSource().getType());
+  if (!tile || !source || source.getRank() <= 2 || tile.getRank() < 2) return;
+  if (tile.getRank() > 2 ? !hasLeadingUnitAxes(tile) : tile.getShape().front() != 1) return;
+  Type sourceType = flattenDestinationType(load.getSource().getType());
+  if (!sourceType) return;
+
+  OpBuilder builder(load);
+  Value row = linearizeLeadingOffsets(builder, load.getLoc(), load.getOffsets(), source.getShape());
+  Value last = load.getOffsets().back();
+  load.getSourceMutable().set(flattenBufferView(load, load.getSource(), sourceType));
+  load.getOffsetsMutable().assign(ValueRange{row, last});
+  if (!load.getPaddedShapes().empty()) {
+    // Copy before assigning: the segment update compacts the operand list in
+    // place, which would corrupt a view into the old storage.
+    load.getPaddedShapesMutable().assign(llvm::to_vector<2>(ValueRange(load.getPaddedShapes()).take_back(2)));
+    load.getValidExtentsMutable().assign(llvm::to_vector<2>(ValueRange(load.getValidExtents()).take_back(2)));
+  }
+
+  TileType rowType = TileType::get(tile.getElementType(), {1, tile.getShape().back()});
+  Value result = load.getResult();
+  result.setType(rowType);
+  if (tile.getRank() == 2) return;
+  // Views re-shape the tile anyway; other users keep the source-rank tile.
+  for (OpOperand &use : llvm::make_early_inc_range(result.getUses())) {
+    Operation *user = use.getOwner();
+    if (isa<pypto::ReshapeOp, pypto::StoreOp>(user)) continue;
+    OpBuilder userBuilder(user);
+    use.set(userBuilder.create<pypto::ReshapeOp>(user->getLoc(), tile, result, ValueRange{}, ValueRange{}));
+  }
+}
+
 static void normalizeStore(pypto::StoreOp store) {
   auto tile = dyn_cast<TileType>(store.getValue().getType());
-  if (!tile || (tile.getRank() != 1 && tile.getRank() != 2)) return;
+  if (!tile || tile.getRank() == 0 || (tile.getRank() > 2 && !hasLeadingUnitAxes(tile))) return;
 
   OpBuilder builder(store);
   Value destination = store.getDest();
   SmallVector<Value> offsets(store.getOffsets().begin(), store.getOffsets().end());
   auto destinationShape = dyn_cast<ShapedType>(destination.getType());
   if (!destinationShape) return;
+
+  if (tile.getRank() > 2) {
+    TileType rowType = TileType::get(tile.getElementType(), {1, tile.getShape().back()});
+    // A store view ([N] -> [1, ..., 1, N]) names the live region for the
+    // store. Narrowing the view itself keeps its window-carrying slice 2-D.
+    auto view = store.getValue().getDefiningOp<pypto::ReshapeOp>();
+    if (view && llvm::all_of(view->getUsers(), [](Operation *user) { return isa<pypto::StoreOp>(user); })) {
+      view.getResult().setType(rowType);
+      if (!view.getValidExtents().empty()) {
+        view.getValidExtentsMutable().assign(llvm::to_vector<2>(ValueRange(view.getValidExtents()).take_back(2)));
+      }
+      if (!view.getExtents().empty()) {
+        view.getExtentsMutable().assign(llvm::to_vector<2>(ValueRange(view.getExtents()).take_back(2)));
+      }
+    } else {
+      store.getValueMutable().set(
+          builder.create<pypto::ReshapeOp>(store.getLoc(), rowType, store.getValue(), ValueRange{}, ValueRange{}));
+    }
+    tile = rowType;
+  }
 
   bool columnTileToHighRankDestination = isColumnTileForHighRankDestination(tile, destinationShape);
   bool needsFlattenedDestination = destinationShape.getRank() != 2;
@@ -282,6 +358,10 @@ struct PyptoNormalizeTileRankPass : impl::PyptoNormalizeTileRankBase<PyptoNormal
       }
       if (auto store = dyn_cast<pypto::StoreOp>(op)) {
         normalizeStore(store);
+        return;
+      }
+      if (auto load = dyn_cast<pypto::LoadOp>(op)) {
+        normalizeLoad(load);
         return;
       }
       if (auto slice = dyn_cast<pypto::SliceOp>(op)) {
