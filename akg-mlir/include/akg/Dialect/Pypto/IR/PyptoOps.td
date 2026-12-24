@@ -78,7 +78,7 @@ def Pypto_ConstantOp : Pypto_Op<"constant"> {
   let hasVerifier = 1;
 }
 
-def Pypto_TileFullOp : Pypto_Op<"tile_full"> {
+def Pypto_TileFullOp : Pypto_Op<"tile_full", [NoMemoryEffect]> {
   let summary = "Allocate a tile filled with a splat value";
   let description =
     [{
@@ -145,7 +145,7 @@ def Pypto_CreateTileOp : Pypto_Op<"create_tile"> {
 // B. Tile views
 //===----------------------------------------------------------------------===//
 
-def Pypto_SliceOp : Pypto_Op<"slice"> {
+def Pypto_SliceOp : Pypto_Op<"slice", [NoMemoryEffect]> {
   let summary = "Cut a statically shaped window out of a tile or tensor";
   let description =
     [{
@@ -392,14 +392,14 @@ def Pypto_ShrOp : Pypto_BinaryOp<"shr"> { let summary = "Elementwise or scalar r
 // DeduceTileRowExpandType contract: both operands carry at least two
 // dimensions, the row vector's last dimension is one, and the row counts
 // agree.
-class Pypto_RowExpandOpBase<string mnemonic> : Pypto_Op<mnemonic> {
+class Pypto_RowExpandOpBase<string mnemonic, list<Trait> traits = []> : Pypto_Op<mnemonic, traits> {
   let arguments = (ins AnyType:$tile, AnyType:$rowVec);
   let results = (outs AnyType:$result);
   let assemblyFormat = "$tile `,` $rowVec attr-dict `:` type($tile) `,` type($rowVec) `to` type($result)";
   let hasVerifier = 1;
 }
 
-def Pypto_RowExpandOp : Pypto_RowExpandOpBase<"row_expand"> {
+def Pypto_RowExpandOp : Pypto_RowExpandOpBase<"row_expand", [NoMemoryEffect]> {
   let summary = "Row-broadcast expansion (`pl.row_expand`)";
   let description =
     [{
