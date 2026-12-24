@@ -1013,7 +1013,7 @@ static SmallVector<int64_t> maskUnpackAllocation(Value mask) {
   return SmallVector<int64_t>(cast<ShapedType>(mask.getType()).getShape());
 }
 
-/// A2/A3 select/expand has no 8-bit form, so unpack BOOL masks into INT32
+/// Select/expand has no 8-bit form, so unpack BOOL masks into INT32
 /// branches. Casts consuming that integer tile derive their own dtype.
 static Type unpackedMaskType(Type maskType, MLIRContext *ctx) {
   Type elem = IntegerType::get(ctx, 32);
@@ -2641,6 +2641,37 @@ static Value restoreLiftedSingletonWindow(npuvector::BroadcastOp op, ShapedType 
   return cur;
 }
 
+static bool isNonRegBroadcast(Operation *op) {
+  auto func = op->getParentOfType<func::FuncOp>();
+  auto arch = func ? func->getAttrOfType<StringAttr>("arch") : StringAttr{};
+  const auto *config = arch ? akg::findHardwareConfig(arch.str()) : nullptr;
+  return config && !config->isRegBasedArch;
+}
+
+static bool needsFp16Broadcast(Operation *op, Type elementType) {
+  return elementType.isInteger(8) && isNonRegBroadcast(op);
+}
+
+static Value restoreByteBroadcast(Location loc, Type type, Value value, ConversionPatternRewriter &rewriter) {
+  auto castOp = rewriter.create<pypto::CastOp>(loc, type, value);
+  castOp.setModeAttr(rewriter.getStringAttr("trunc"));
+  return castOp.getResult();
+}
+
+static LogicalResult prepareGeneralLiftInput(npuvector::BroadcastOp op, Value &input, ShapedType &result,
+                                             ConversionPatternRewriter &rewriter) {
+  if (!needsFp16Broadcast(op, result.getElementType())) return success();
+  auto tile = dyn_cast<pypto::TileType>(input.getType());
+  if (!tile) return failure();
+  result = result.clone(rewriter.getF16Type());
+  input = rewriter.create<pypto::CastOp>(op.getLoc(), tile.cloneWith(std::nullopt, rewriter.getF16Type()), input);
+  return success();
+}
+
+static bool isSingletonColumn(bool singleton, pypto::TileType tile) {
+  return singleton && tile.getRank() == 2 && tile.getShape().back() == 1;
+}
+
 static LogicalResult materializeGeneralLift(npuvector::BroadcastOp op, ShapedType resultType,
                                             npuvector::NPUVectorType srcType, ArrayRef<int64_t> dimension,
                                             ConversionPatternRewriter &rewriter) {
@@ -2670,16 +2701,16 @@ static LogicalResult materializeGeneralLift(npuvector::BroadcastOp op, ShapedTyp
   appendLiftConservedExtents(isDropped, rank, srcRank, srcAlloc, curShape, loc, curExtents, curValid, rewriter);
   Value cur = mapped(rewriter, op.getSource());
   auto sourceTile = dyn_cast<pypto::TileType>(cur.getType());
+  if (failed(prepareGeneralLiftInput(op, cur, shapedResult, rewriter))) return failure();
   bool singleton = srcRank == 0 && rank == 2 && sourceTile;
-  bool singletonColumn = singleton && sourceTile.getRank() == 2 && sourceTile.getShape().back() == 1;
   // A rank-zero source may already occupy a padded column. The first
   // row expand can consume that column directly.
-  if (!singletonColumn) {
+  if (!isSingletonColumn(singleton, sourceTile)) {
     ValueRange shape = curExtents.empty() ? ValueRange(curBounds) : ValueRange(curExtents);
     cur = createReshape(rewriter, loc, pyptoExtentType(pyptoType(shapedResult.clone(curShape)), shape),
-                        mapped(rewriter, op.getSource()), shape, mapped(rewriter, ValueRange(curValid)));
+                        cur, shape, mapped(rewriter, ValueRange(curValid)));
   }
-  std::string zero = isa<FloatType>(resultType.getElementType()) ? "0.0" : "0";
+  std::string zero = isa<FloatType>(shapedResult.getElementType()) ? "0.0" : "0";
   // Lift one dropped axis at a time, tail first so every expand only
   // meets already-lifted axes behind the one it broadcasts.
   for (auto droppedIt = droppedAxes.rbegin(); droppedIt != droppedAxes.rend(); ++droppedIt) {
@@ -2702,6 +2733,10 @@ static LogicalResult materializeGeneralLift(npuvector::BroadcastOp op, ShapedTyp
     curShape = std::move(targetShape);
     curAllocShape = curShape;
     curBounds = std::move(targetBounds);
+  }
+  if (shapedResult != convertedResult) {
+    Type original = cast<ShapedType>(cur.getType()).clone(resultType.getElementType());
+    cur = restoreByteBroadcast(loc, original, cur, rewriter);
   }
   if (singleton) cur = restoreLiftedSingletonWindow(op, resultType, cur, rewriter);
   rewriter.replaceOp(op, cur);
@@ -2734,15 +2769,14 @@ static SmallVector<Value> broadcastValidExtents(npuvector::BroadcastOp op, Shape
   return validExtents;
 }
 
-static Value createLiftedVectorView(npuvector::BroadcastOp op, Type type, ValueRange extents, unsigned axis,
-                                   ConversionPatternRewriter &rewriter) {
+static Value createLiftedVectorView(npuvector::BroadcastOp op, Value input, Type type, ValueRange extents,
+                                    unsigned axis, ConversionPatternRewriter &rewriter) {
   auto resultType = cast<ShapedType>(op.getResult().getType());
   SmallVector<Value> valid;
   if (resultType.isDynamicDim(axis)) {
     auto indices = extentOperandIndices(resultType, op.getDynamicSizes().size());
     if (succeeded(indices)) {
       Value requested = op.getDynamicSizes()[*(*indices)[axis]];
-      Value input = mapped(rewriter, op.getSource());
       auto tile = dyn_cast<pypto::TileType>(input.getType());
       auto window = tileValidExtents(input);
       // [R] -> [R, 1] inherits the row count when the allocation and valid extent both match.
@@ -2755,7 +2789,7 @@ static Value createLiftedVectorView(npuvector::BroadcastOp op, Type type, ValueR
       }
     }
   }
-  return createReshape(rewriter, op.getLoc(), pyptoExtentType(type, extents), mapped(rewriter, op.getSource()),
+  return createReshape(rewriter, op.getLoc(), pyptoExtentType(type, extents), input,
                        mapped(rewriter, extents), mapped(rewriter, ValueRange(valid)));
 }
 
@@ -2800,6 +2834,7 @@ static std::pair<Type, SmallVector<Value>> liftedVectorView(npuvector::Broadcast
   return {vecType, vecExtents};
 }
 
+// TEXPANDS do not support i8 tiles. FP16 represents every byte exactly.
 /// Materializes a rank-1 tile broadcast lifted onto a rank-2 result:
 /// `pl.row/col_expand_add(tile_full(0), reshape(src))` spells
 /// `0 + broadcast(src)`, a pure promotion that cannot change the lifted
@@ -2823,12 +2858,18 @@ static std::pair<Type, SmallVector<Value>> liftedVectorView(npuvector::Broadcast
 /// expand still combines same-shaped tiles. The identity-mapped axis
 /// must agree on extent and staticality, or a constant source could
 /// be reshaped past its allocation bound.
-static Value expandSingletonToVector(Value source, Location loc, int64_t cols, bool preserveFirstRow,
-                                                    ConversionPatternRewriter &rewriter) {
+static Value expandSingletonToVector(Value source, npuvector::BroadcastOp op, int64_t cols, bool preserveFirstRow,
+                                     ConversionPatternRewriter &rewriter) {
+  Location loc = op.getLoc();
   auto tile = dyn_cast<pypto::TileType>(source.getType());
   if (!tile || tile.getRank() > 2 ||
       (tile.getRank() == 2 && !llvm::is_contained(tile.getShape(), 1))) {
     return {};
+  }
+  Type originalType = tile.getElementType();
+  if (needsFp16Broadcast(op, originalType)) {
+    tile = pypto::TileType::get(rewriter.getContext(), rewriter.getF16Type(), tile.getShape());
+    source = rewriter.create<pypto::CastOp>(loc, tile, source);
   }
   int64_t allocated = cols;
   auto rowType = pypto::TileType::get(rewriter.getContext(), tile.getElementType(), {1, allocated});
@@ -2848,7 +2889,10 @@ static Value expandSingletonToVector(Value source, Location loc, int64_t cols, b
     expanded = rewriter.create<pypto::SliceOp>(loc, rowType, expanded, rewriter.getDenseI64ArrayAttr({1, allocated}),
                                                ValueRange{zero, zero}, DenseI64ArrayAttr{});
   }
-  return createReshape(rewriter, loc, result, expanded);
+  Value vector = createReshape(rewriter, loc, result, expanded);
+  if (tile.getElementType() == originalType) return vector;
+  auto original = pypto::TileType::get(rewriter.getContext(), originalType, {allocated});
+  return restoreByteBroadcast(loc, original, vector, rewriter);
 }
 
 // A norm that is also stored can acquire extra rows during alignment. Only
@@ -2889,7 +2933,7 @@ static LogicalResult materializeSingletonVector(npuvector::BroadcastOp op, Shape
           return div && div.getRhs() == broadcast.getResult() && div.getLhs() != broadcast.getResult();
         });
     });
-  Value expanded = expandSingletonToVector(source, op.getLoc(), cols, !privateNorm, rewriter);
+  Value expanded = expandSingletonToVector(source, op, cols, !privateNorm, rewriter);
   if (!expanded) return failure();
   rewriter.replaceOp(op, expanded);
   return success();
@@ -2931,6 +2975,31 @@ static Value expandOntoCarrier(Location loc, bool rowLift, Type extentType, Type
     }
   }
   return result;
+}
+
+static std::pair<Value, Type> prepareLiftedBroadcastInput(npuvector::BroadcastOp op, Type original,
+                                                         ConversionPatternRewriter &rewriter) {
+  Value input = mapped(rewriter, op.getSource());
+  if (needsFp16Broadcast(op, original)) {
+    Type compute = rewriter.getF16Type();
+    auto wide = cast<pypto::TileType>(input.getType()).cloneWith(std::nullopt, compute);
+    return {rewriter.create<pypto::CastOp>(op.getLoc(), wide, input).getResult(), compute};
+  }
+  if (original.isInteger(64) && isNonRegBroadcast(op)) {
+    // Commute sign extension with broadcast; never narrow arbitrary i64 data.
+    auto ext = op.getSource().getDefiningOp<npuvector::ExtSIOp>();
+    if (ext && cast<ShapedType>(ext->getOperand(0).getType()).getElementType().isInteger(32)) {
+      return {mapped(rewriter, ext->getOperand(0)), rewriter.getI32Type()};
+    }
+  }
+  return {input, original};
+}
+
+static Value restoreLiftedBroadcastResult(Location loc, Type result, Type original, Type compute, Value expanded,
+                                          ConversionPatternRewriter &rewriter) {
+  if (compute == original) return expanded;
+  if (original.isInteger(8)) return restoreByteBroadcast(loc, result, expanded, rewriter);
+  return rewriter.create<pypto::CastOp>(loc, result, expanded).getResult();
 }
 
 static LogicalResult materializeLiftedBroadcast(npuvector::BroadcastOp op, ShapedType resultType,
@@ -2975,10 +3044,13 @@ static LogicalResult materializeLiftedBroadcast(npuvector::BroadcastOp op, Shape
   // Lifts the rank-1 source onto the result grid: the reshaped vector is
   // [rows, 1] for a row lift, [1, cols] for a column lift, and a zero carrier
   // of the result geometry takes the expand.
+  Type original = resultType.getElementType();
+  auto [input, compute] = prepareLiftedBroadcastInput(op, original, rewriter);
   auto lift = [&](Type elemType) -> Value {
     auto [vecType, vecExtents] =
         liftedVectorView(op, srcType, srcExtent, axis, *extents, rowLift, loc, rewriter);
-    Value vec = createLiftedVectorView(op, cast<ShapedType>(vecType).clone(elemType), vecExtents, axis, rewriter);
+    Type viewType = cast<ShapedType>(vecType).clone(elemType);
+    Value vec = createLiftedVectorView(op, input, viewType, vecExtents, axis, rewriter);
     std::string zero = isa<FloatType>(elemType) ? "0.0" : "0";
     Type extentType = pyptoExtentType(convertedResult, ValueRange(*extents));
     if (auto tile = dyn_cast<pypto::TileType>(extentType)) {
@@ -2990,7 +3062,9 @@ static LogicalResult materializeLiftedBroadcast(npuvector::BroadcastOp op, Shape
             .getResult();
     return expandOntoCarrier(loc, rowLift, extentType, resultTileType, carrier, vec, *extents, carrierValid, rewriter);
   };
-  rewriter.replaceOp(op, lift(resultType.getElementType()));
+  Value expanded = lift(compute);
+  expanded = restoreLiftedBroadcastResult(loc, convertedResult, original, compute, expanded, rewriter);
+  rewriter.replaceOp(op, expanded);
   return success();
 }
 
@@ -3080,10 +3154,16 @@ class BroadcastPattern : public OpConversionPattern<BroadcastOp> {
     convertedResult = pyptoExtentType(convertedResult, *extents);
 
     auto materializeFull = [&](StringRef value) -> Value {
-      Value full =
-        createTileFull(loc, pyptoExtentType(convertedResult, ValueRange(*extents)),
-                              rewriter.getStringAttr(value), mapped(rewriter, ValueRange(*extents)), rewriter)
-          .getResult();
+      Type fillType = convertedResult;
+      if (needsFp16Broadcast(op, resultType.getElementType())) {
+        fillType = pypto::TileType::get(rewriter.getContext(), rewriter.getF16Type(),
+                                       cast<pypto::TileType>(convertedResult).getShape());
+      }
+      Value full = createTileFull(loc, fillType, rewriter.getStringAttr(value),
+                                  mapped(rewriter, ValueRange(*extents)), rewriter);
+      if (fillType != convertedResult) {
+        full = restoreByteBroadcast(loc, convertedResult, full, rewriter);
+      }
       if (validExtents.empty()) {
         return full;
       }
@@ -3108,6 +3188,12 @@ class BroadcastPattern : public OpConversionPattern<BroadcastOp> {
         SmallVector<Value> rowValid{one, mapped(rewriter, validExtents.front())};
         Type element = tile.getElementType();
         Type rowType = pyptoExtentType(convertedResult, rowExtents);
+        bool widen = needsFp16Broadcast(op, element);
+        if (widen) {
+          element = rewriter.getF16Type();
+          scalar = rewriter.create<pypto::CastOp>(loc, tile.cloneWith(std::nullopt, element), scalar);
+          rowType = cast<ShapedType>(rowType).clone(element);
+        }
         Type singleton = pypto::TileType::get(rewriter.getContext(), element, {1, 1});
         if (scalar.getType() != singleton) {
           scalar = createReshape(rewriter, loc, singleton, scalar);
@@ -3115,6 +3201,9 @@ class BroadcastPattern : public OpConversionPattern<BroadcastOp> {
         Value carrier = createTileFull(loc, rowType, rewriter.getStringAttr("0"), rowExtents, rewriter);
         carrier = createReshape(rewriter, loc, rowType, carrier, rowExtents, rowValid);
         Value expanded = rewriter.create<pypto::RowExpandAddOp>(loc, rowType, carrier, scalar);
+        if (widen) {
+          expanded = restoreByteBroadcast(loc, pyptoExtentType(convertedResult, rowExtents), expanded, rewriter);
+        }
         rewriter.replaceOp(op, createReshape(rewriter, op.getLoc(), convertedResult, expanded, mapped(rewriter,
                                              ValueRange(*extents))));
         return success();
@@ -3193,7 +3282,8 @@ class TileBroadcastFusionPattern : public OpConversionPattern<npuvector::Broadca
     if (failed(lifted)) {
       return rewriter.notifyMatchFailure(op, "dynamic broadcast must carry per-dimension max sizes");
     }
-    Value vec = createLiftedVectorView(op, lifted->first, lifted->second, rowLift ? 0 : 1, rewriter);
+    Value vec = createLiftedVectorView(op, mapped(rewriter, op.getSource()), lifted->first, lifted->second,
+                                       rowLift ? 0 : 1, rewriter);
     for (auto [user, tile] : consumers) {
       // The expand lands at the consumer, not at the broadcast: the
       // tile operand may be defined between the two, and an expand
@@ -3238,7 +3328,8 @@ class TileBroadcastFusionPattern : public OpConversionPattern<npuvector::Broadca
       if (failed(lifted)) {
         continue;
       }
-      Value vec = createLiftedVectorView(broadcast, lifted->first, lifted->second, rowLift ? 0 : 1, rewriter);
+      Value vec = createLiftedVectorView(broadcast, mapped(rewriter, broadcast.getSource()), lifted->first,
+                                         lifted->second, rowLift ? 0 : 1, rewriter);
       rewriter.replaceOp(op, makeExpand(op, rowLift, operands[1 - broadcastIndex], vec, rewriter)->getResults());
       return true;
     }
