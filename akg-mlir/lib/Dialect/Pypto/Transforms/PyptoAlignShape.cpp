@@ -1449,6 +1449,61 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     });
   }
 
+  // Expose contiguous columns as rows locally. A private compare mask stays
+  // in row form until its select consumes it, since PyPTO packs it by row.
+  static void runColumnAsRow(Operation *op) {
+    OpBuilder builder(op);
+    auto loc = op->getLoc();
+    auto row = [](TileType type) { return TileType::get(type.getElementType(), {1, type.getShape().front()}); };
+    for (OpOperand &operand : op->getOpOperands()) {
+      auto type = dyn_cast<TileType>(operand.get().getType());
+      if (!type || type.getShape().back() != 1) continue;
+      operand.set(builder.create<pypto::ReshapeOp>(loc, row(type), operand.get(), ValueRange{}, ValueRange{}));
+    }
+    Value result = op->getResult(0);
+    auto column = cast<TileType>(result.getType());
+    result.setType(row(column));
+    if (isa<pypto::CmpOp>(op)) return;
+    builder.setInsertionPointAfter(op);
+    auto restored = builder.create<pypto::ReshapeOp>(loc, column, result, ValueRange{}, ValueRange{});
+    result.replaceAllUsesExcept(restored.getResult(), restored.getOperation());
+  }
+
+  // A2/A3 TFILLPAD computes right padding from the column count.
+  static void padColumnAsRow(pypto::FillPadExpandOp pad) {
+    auto src = dyn_cast<TileType>(pad.getSource().getType());
+    auto dst = dyn_cast<TileType>(pad.getResult().getType());
+    if (!src || !dst || src.getRank() != 2 || dst.getRank() != 2) return;
+    auto from = src.getShape();
+    auto to = dst.getShape();
+    if (from[1] != 1 || to[1] != 1 || from[0] <= 1 || to[0] <= from[0]) return;
+    runColumnAsRow(pad);
+  }
+
+  // On A2/A3 the compare needs an aligned row and TSELS sizes its scratch
+  // from the source width before backend layout repair.
+  static void selectColumnAsRow(pypto::SelectOp select) {
+    auto cmp = select.getCondition().getDefiningOp<pypto::CmpOp>();
+    auto mask = dyn_cast<TileType>(select.getCondition().getType());
+    if (!cmp || !cmp->hasOneUse() || !mask || mask.getRank() != 2) return;
+    auto shape = mask.getShape();
+    if (shape[1] != 1 || shape[0] <= 1 || !isa<TileType>(select.getResult().getType())) return;
+    for (Value v : {cmp.getLhs(), cmp.getRhs(), select.getTrueValue(), select.getFalseValue(), select.getResult()}) {
+      auto type = dyn_cast<TileType>(v.getType());
+      if (type && (type.getShape() != shape || shape[0] % allocationUnit(type.getElementType()) != 0)) return;
+    }
+    runColumnAsRow(cmp);
+    runColumnAsRow(select);
+  }
+
+  void legalizeColumnOps() {
+    auto arch = getOperation()->getAttrOfType<StringAttr>("arch");
+    const auto *config = arch ? akg::findHardwareConfig(arch.str()) : nullptr;
+    if (!config || config->isRegBasedArch) return;
+    getOperation().walk(padColumnAsRow);
+    getOperation().walk(selectColumnAsRow);
+  }
+
   void runOnOperation() override {
     shapes.clear();
     axes.clear();
@@ -1523,6 +1578,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     });
     getOperation().walk([&](pypto::ReshapeOp view) { cropPaddedReshape(view); });
     getOperation().walk([](pypto::StoreOp store) { materializeValidExtents(store.getValue()); });
+    legalizeColumnOps();
     if (getOperation()
           .walk([&](Operation *op) {
             if (failed(verifyAlignedOperation(op, singleRowBroadcasts.contains(op)))) return WalkResult::interrupt();
