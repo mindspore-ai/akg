@@ -1101,12 +1101,12 @@ static bool hasReadBeforeWriteInLoop(affine::AffineForOp hostLoop, affine::Affin
 
 // Simulate the candidate fusion on temporary clones and report whether its
 // resulting host loop can read an element before the first write to that
-// element.  The caller passes the roots in the same order as fuseLoops; it
-// swaps them before calling this helper when the physical fusion direction is
-// reversed.  A store to the same memref in another affine.for initializes the
+// element. The caller passes roots in original src/dst order and the explicit
+// direction flag normalizes them to the physical fuseLoops order. A store to
+// the same memref in another affine.for initializes the
 // buffer and makes the read-before-write sequence legal.
 static bool hasReadBeforeWriteAfterFusion(affine::AffineForOp srcRoot, affine::AffineForOp dstRoot,
-                                          const affine::ComputationSliceState &slice) {
+                                          const affine::ComputationSliceState &slice, bool srcDstReversed) {
   if (!srcRoot || !dstRoot || slice.ivs.empty()) {
     return false;
   }
@@ -1115,22 +1115,27 @@ static bool hasReadBeforeWriteAfterFusion(affine::AffineForOp srcRoot, affine::A
     return false;
   }
 
+  // Normalize to the exact order used by applySliceFusion. Reverse fusion
+  // clones the original destination into the original source.
+  affine::AffineForOp fusionSrc = srcDstReversed ? dstRoot : srcRoot;
+  affine::AffineForOp fusionDst = srcDstReversed ? srcRoot : dstRoot;
+
   // Clone both roots into the original block, fuse the clones, inspect the
   // resulting host loop, and erase all clones afterwards. No original root is
   // passed to fuseLoops and the original IR is restored before returning.
   IRMapping mapper;
-  OpBuilder builder(srcRoot->getBlock(), srcRoot->getBlock()->end());
+  OpBuilder builder(fusionSrc->getBlock(), fusionSrc->getBlock()->end());
   affine::AffineForOp clonedSrc;
   affine::AffineForOp clonedDst;
   auto cloneRoot = [&](affine::AffineForOp root) {
     return cast<affine::AffineForOp>(builder.clone(*root.getOperation(), mapper));
   };
-  if (srcRoot->isBeforeInBlock(dstRoot)) {
-    clonedSrc = cloneRoot(srcRoot);
-    clonedDst = cloneRoot(dstRoot);
+  if (fusionSrc->isBeforeInBlock(fusionDst)) {
+    clonedSrc = cloneRoot(fusionSrc);
+    clonedDst = cloneRoot(fusionDst);
   } else {
-    clonedDst = cloneRoot(dstRoot);
-    clonedSrc = cloneRoot(srcRoot);
+    clonedDst = cloneRoot(fusionDst);
+    clonedSrc = cloneRoot(fusionSrc);
   }
 
   affine::ComputationSliceState clonedSlice = slice;
@@ -1148,12 +1153,9 @@ static bool hasReadBeforeWriteAfterFusion(affine::AffineForOp srcRoot, affine::A
   }
   clonedSlice.insertPoint = mappedInsert->getIterator();
 
-  // The caller swaps the roots before invoking this helper when the actual
-  // fusion is reversed, so these arguments are always in the same guest/host
-  // order as the real fuseLoops call.
   affine::fuseLoops(clonedSrc, clonedDst, clonedSlice);
 
-  bool invalid = hasReadBeforeWriteInLoop(clonedDst, srcRoot, dstRoot, clonedSrc);
+  bool invalid = hasReadBeforeWriteInLoop(clonedDst, fusionSrc, fusionDst, clonedSrc);
 
   if (clonedDst && clonedDst->getBlock()) clonedDst.erase();
   if (clonedSrc && clonedSrc->getBlock()) clonedSrc.erase();
@@ -1979,7 +1981,9 @@ unsigned FusionCodeGenHelper::findMaxLegalFusionDepth(
       // operation order that will actually be emitted.  Keep the check for
       // perfect nests, where fuseLoops is the implementation used below.
       if ((srcInfo.isPerfect || dstInfo.isPerfect) &&
-          hasReadBeforeWriteAfterFusion(srcAffineForOp, dstAffineForOp, sliceState)) {
+          hasReadBeforeWriteAfterFusion(srcDstReversed ? dstAffineForOp : srcAffineForOp,
+                                        srcDstReversed ? srcAffineForOp : dstAffineForOp, sliceState,
+                                        srcDstReversed)) {
         llvm::dbgs() << "Skipping fusion depth " << depth << " due to read-before-write\n";
         continue;
       }
@@ -2104,7 +2108,11 @@ void FusionCodeGenHelper::doFuse(unsigned srcGroupId, unsigned dstGroupId, affin
   }
 
   if (maxLegalFusionDepth == 0) {
-    doIFuse(srcGroupId, dstGroupId, srcInfo, dstInfo, plan);
+    // A zero plan depth means the analyzer found no legal shared prefix. Keep
+    // the historical I-fusion fallback only for plans that still carry a
+    // non-zero dependence depth; reduction plans are capped to zero earlier.
+    if (depInfo.loopDepth != 0)
+      doIFuse(srcGroupId, dstGroupId, srcInfo, dstInfo, plan);
     return;
   }
 

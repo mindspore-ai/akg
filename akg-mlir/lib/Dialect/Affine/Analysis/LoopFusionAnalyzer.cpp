@@ -52,6 +52,46 @@
 namespace mlir {
 namespace akg {
 
+// Reduction results are not complete until every loop IV omitted from the
+// producer store has finished. Cap the dependence depth at the first omitted
+// producer loop so the generated FusionPlan records the legal shared prefix.
+static unsigned capReductionPlanDepth(Operation *rootOp, Value memref, unsigned depth) {
+  auto root = dyn_cast_or_null<affine::AffineForOp>(rootOp);
+  if (!root || !memref)
+    return depth;
+
+  SmallVector<affine::AffineForOp, kSmallVectorSizeFour> loops;
+  affine::AffineForOp current = root;
+  while (current) {
+    loops.push_back(current);
+    affine::AffineForOp child;
+    for (Operation &op : *current.getBody()) {
+      if (auto nested = dyn_cast<affine::AffineForOp>(op)) {
+        child = nested;
+        break;
+      }
+    }
+    current = child;
+  }
+
+  SmallVector<bool, kSmallVectorSizeFour> used(loops.size(), false);
+  bool foundStore = false;
+  root.walk([&](Operation *op) {
+    auto write = dyn_cast<affine::AffineWriteOpInterface>(op);
+    if (!write || affine::getSourceMemRef(write.getMemRef()) != affine::getSourceMemRef(memref))
+      return;
+    foundStore = true;
+    for (unsigned i = 0; i < loops.size(); ++i)
+      used[i] |= llvm::is_contained(write.getMapOperands(), loops[i].getInductionVar());
+  });
+  if (!foundStore)
+    return depth;
+  for (unsigned i = 0; i < used.size(); ++i)
+    if (!used[i])
+      return std::min(depth, i);
+  return depth;
+}
+
 // Returns true if srcOp and dstOp have provably disjoint memref access ranges.
 // Returns false (safe: keep the edge) on any failure or overlap.
 static bool accessRangesAreDisjoint(Operation *srcOp, Operation *dstOp) {
@@ -1087,6 +1127,11 @@ void FusionAnalyzer::collectFusionSourceGroups(const GroupPtr &targetGroup, std:
         entry.memrefKind = MemrefKind::Input;
       } else {
         entry.memrefKind = MemrefKind::Normal;
+      }
+      if (sourceGroup->groupTemplate == OperatorTemplate::Reduction) {
+        if (auto *sourceNode = depGraph.getNode(sourceGroup->rootId)) {
+          entry.loopDepth = capReductionPlanDepth(sourceNode->op, entry.memref, entry.loopDepth);
+        }
       }
       auto &accum = depAccumMap[sourceGroupId];
       if (accum.predNodeId == UINT_MAX || entry.loopDepth < accum.loopDepth) {
