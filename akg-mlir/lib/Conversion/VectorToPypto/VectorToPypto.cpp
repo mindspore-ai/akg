@@ -45,6 +45,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Transforms/DialectConversion.h"
 
@@ -915,7 +916,8 @@ class XorToPyptoPattern : public OpConversionPattern<arith::XOrIOp> {
 /// Rewrites signed min/max into the pypto op chosen by operand kind:
 /// scalars go to `pypto.max`/`pypto.min` (PyPTO's scalar-only forms),
 /// tiles keep `pypto.maximum`/`pypto.minimum` (elementwise, tile-only
-/// forms).
+/// forms), and a broadcast operand fuses onto the tile-scalar
+/// `maximums`/`minimums` or the row/col expand forms first.
 template <typename SourceOp, typename ScalarOp, typename TileOp>
 class MinMaxToPyptoPattern : public OpConversionPattern<SourceOp> {
  public:
@@ -924,6 +926,14 @@ class MinMaxToPyptoPattern : public OpConversionPattern<SourceOp> {
   LogicalResult matchAndRewrite(SourceOp op, typename SourceOp::Adaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const override {
     if (isa<VectorType, npuvector::NPUVectorType, pypto::TileType>(op.getLhs().getType())) {
+      // Scalar and vector broadcast operands fuse the same way as the other
+      // elementwise binaries (the scalar form is `maximums`/`minimums`).
+      if (fuseScalarBroadcastConsumer(op, adaptor.getOperands(), rewriter)) {
+        return success();
+      }
+      if (fuseTileBroadcastConsumer(op, adaptor.getOperands(), rewriter)) {
+        return success();
+      }
       rewriter.replaceOpWithNewOp<TileOp>(op, pyptoResultTypes(op, adaptor.getOperands()), adaptor.getOperands());
     } else {
       rewriter.replaceOpWithNewOp<ScalarOp>(op, pyptoResultTypes(op, adaptor.getOperands()), adaptor.getOperands());
@@ -1188,11 +1198,65 @@ static void replaceWithPackedMask(Operation *replaced, Value mask, ConversionPat
   }
 }
 
+/// Reads the one element of a rank-0 npuvector's converted tile. The tile is
+/// re-viewed as `[1, 1]` first: `pypto-normalize-tile-rank` promotes rank-1
+/// tile operands to `[1, N]` and would break a single-index read.
+static Value readSingletonTile(ConversionPatternRewriter &rewriter, Location loc, Value tile) {
+  Type scalarType = cast<pypto::TileType>(tile.getType()).getElementType();
+  Type singleton = pypto::TileType::get(rewriter.getContext(), scalarType, {1, 1});
+  if (tile.getType() != singleton) {
+    tile = rewriter.create<pypto::ReshapeOp>(loc, singleton, tile, ValueRange(), ValueRange());
+  }
+  Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+  return rewriter.create<pypto::ReadOp>(loc, scalarType, tile, ValueRange{zero, zero});
+}
+
+/// The predicate of a comparison with its operands swapped.
+static pypto::CmpPredicate swappedCmpPredicate(pypto::CmpPredicate predicate) {
+  switch (predicate) {
+    case pypto::CmpPredicate::eq:
+    case pypto::CmpPredicate::ne:
+      return predicate;
+    case pypto::CmpPredicate::lt:
+      return pypto::CmpPredicate::gt;
+    case pypto::CmpPredicate::le:
+      return pypto::CmpPredicate::ge;
+    case pypto::CmpPredicate::gt:
+      return pypto::CmpPredicate::lt;
+    case pypto::CmpPredicate::ge:
+      return pypto::CmpPredicate::le;
+  }
+  return predicate;
+}
+
+/// The broadcast in a comparison operand when it splats a scalar
+/// (including a rank-0 npuvector) into a tile.
+static npuvector::BroadcastOp getScalarBroadcast(Value operand) {
+  auto broadcast = operand.getDefiningOp<npuvector::BroadcastOp>();
+  if (!broadcast) return nullptr;
+  Type sourceType = broadcast.getSource().getType();
+  if (auto source = dyn_cast<npuvector::NPUVectorType>(sourceType)) {
+    return source.getRank() == 0 ? broadcast : nullptr;
+  }
+  return isa<FloatType, IntegerType, IndexType>(sourceType) ? broadcast : nullptr;
+}
+
 /// Rewrites an integer/float tile comparison into `pypto.cmp`: the
 /// predicate maps onto the matching PyPTO comparison kind, and the
 /// `pl.cmp` type codes coincide with the enum values (0=eq .. 5=ge).
 /// Scalar comparisons keep the arith op: `pl.cmp` has no scalar overload,
 /// so stage two maps them onto the infix eq/ne/lt/le/gt/ge pseudo-callees.
+///
+/// A broadcast of a scalar (a rank-0 npuvector or a plain scalar constant) is
+/// lifted onto a tile carrier
+/// (`tile_full` + reshape + row expand), which would make the comparison a
+/// tile/tile `pl.cmp`. The runtime zeroes the comparison's destination
+/// before comparing, and the packed mask may be allocated over an operand
+/// that dies at the comparison, so the comparison would read zeroed data.
+/// The scalar is read out of its converted `[1]` tile instead and the
+/// comparison takes the tile-scalar `pl.tile.cmps` form, which has no zero
+/// step; a broadcast on the lhs swaps the operands and inverts the
+/// predicate.
 template <typename SourceOp>
 class CmpToPyptoPattern : public OpConversionPattern<SourceOp> {
  public:
@@ -1225,9 +1289,28 @@ class CmpToPyptoPattern : public OpConversionPattern<SourceOp> {
     }
     auto predicate = static_cast<pypto::CmpPredicate>(*code);
     Location loc = op->getLoc();
-    Type resultType = pyptoResultTypes(op, adaptor.getOperands()).front();
-    Value mask = rewriter.create<pypto::CmpOp>(loc, pyptoType(resultType), predicate, adaptor.getOperands()[0],
-                                               adaptor.getOperands()[1]);
+    Value lhs = adaptor.getOperands()[0];
+    Value rhs = adaptor.getOperands()[1];
+    // The rank-0 broadcast's scalar, or null when the operand is not one (or
+    // its source is not a converted tile yet).
+    auto broadcastScalar = [&](Value operand) -> Value {
+      auto broadcast = getScalarBroadcast(operand);
+      if (!broadcast) return {};
+      Value source = mapped(rewriter, broadcast.getSource());
+      if (isa<pypto::TileType>(source.getType())) {
+        return readSingletonTile(rewriter, loc, source);
+      }
+      return source;
+    };
+    if (Value scalar = broadcastScalar(op.getRhs())) {
+      rhs = scalar;
+    } else if (Value scalar = broadcastScalar(op.getLhs())) {
+      lhs = adaptor.getOperands()[1];
+      rhs = scalar;
+      predicate = swappedCmpPredicate(predicate);
+    }
+    Type resultType = pyptoResultTypes(op, SmallVector<Value>{lhs, rhs}).front();
+    Value mask = rewriter.create<pypto::CmpOp>(loc, pyptoType(resultType), predicate, lhs, rhs);
     replaceWithPackedMask(op, mask, rewriter);
     return success();
   }
@@ -3582,7 +3665,12 @@ static bool fuseTileBroadcastConsumer(Operation *op, ValueRange operands, Conver
 /// whose materialized lhs would still fail `pl.div`'s same-valid-shape
 /// contract — and subtraction with the broadcast on its lhs becomes
 /// `pypto.add(pypto.neg %tile, %scalar)`, keeping the tile-first operand
-/// order the runtime's `pl.sub` demands. A materialized broadcast tile
+/// order the runtime's `pl.sub` demands. Bitwise and/or fuse onto the
+/// scalar forms of `pl.and_`/`pl.or_` the same way (both commutative);
+/// shifts fuse only on the rhs (`pl.shl`/`pl.shr` are tile-first, so a
+/// `scalar << tile` keeps its carrier), and integer min/max bounds fuse
+/// onto the tile-scalar `maximums`/`minimums` like the float clamps. A
+/// materialized broadcast tile
 /// cannot follow the loads'
 /// shape convention (leading 1s to the source rank plus 32B-aligned
 /// columns — the alignment is dtype-relative, so an f32 carrier drifts
@@ -3600,23 +3688,28 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
   using OpConversionPattern<npuvector::BroadcastOp>::OpConversionPattern;
 
   /// Binary arith ops that map onto a pypto tile binary (mirroring the
-  /// OpToPyptoOpPattern registrations).
+  /// OpToPyptoOpPattern registrations). XOR is excluded: its pypto form
+  /// needs a scratch tile as large as the tile operand, so fusing the
+  /// scalar would merely swap the carrier for an equally sized scratch and
+  /// save nothing.
   static bool isFusableArithBinary(Operation *op) {
     return isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
-               arith::DivSIOp, arith::DivUIOp>(op);
+               arith::DivSIOp, arith::DivUIOp, arith::AndIOp, arith::OrIOp, arith::ShLIOp, arith::ShRSIOp,
+               arith::ShRUIOp>(op);
   }
 
   /// Commutative binaries may take the broadcast on either side; the
   /// operands swap into the runtime's tile-first form.
   static bool isCommutativeArith(Operation *op) {
-    return isa<arith::AddFOp, arith::AddIOp, arith::MulFOp, arith::MulIOp>(op);
+    return isa<arith::AddFOp, arith::AddIOp, arith::MulFOp, arith::MulIOp, arith::AndIOp, arith::OrIOp>(op);
   }
 
-  /// Float min/max clamp bounds fuse onto the runtime's tile-scalar
-  /// `maximums`/`minimums` forms (TMAXS/TMINS): the clamp is commutative,
-  /// so the broadcast may sit on either side.
+  /// Float and integer min/max clamp bounds fuse onto the runtime's
+  /// tile-scalar `maximums`/`minimums` forms (TMAXS/TMINS): the clamp is
+  /// commutative, so the broadcast may sit on either side.
   static bool isFusableClampBinary(Operation *op) {
-    return isa<arith::MaximumFOp, arith::MinimumFOp>(op);
+    return isa<arith::MaximumFOp, arith::MinimumFOp, arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp,
+               arith::MinUIOp>(op);
   }
 
   /// A non-finite clamp bound (-inf/+inf/nan) must stay on the `tile_full`
@@ -3775,6 +3868,18 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
       } else if (isa<arith::MulFOp, arith::MulIOp>(user)) {
         rewriter.replaceOpWithNewOp<pypto::MulOp>(user, pyptoResultTypes(user, operands), mapped(rewriter, tile),
                                                   mapped(rewriter, scalar));
+      } else if (isa<arith::AndIOp>(user)) {
+        rewriter.replaceOpWithNewOp<pypto::AndOp>(user, pyptoResultTypes(user, operands), mapped(rewriter, tile),
+                                                  mapped(rewriter, scalar));
+      } else if (isa<arith::OrIOp>(user)) {
+        rewriter.replaceOpWithNewOp<pypto::OrOp>(user, pyptoResultTypes(user, operands), mapped(rewriter, tile),
+                                                 mapped(rewriter, scalar));
+      } else if (isa<arith::ShLIOp>(user)) {
+        rewriter.replaceOpWithNewOp<pypto::ShlOp>(user, pyptoResultTypes(user, operands), mapped(rewriter, tile),
+                                                  mapped(rewriter, scalar));
+      } else if (isa<arith::ShRSIOp, arith::ShRUIOp>(user)) {
+        rewriter.replaceOpWithNewOp<pypto::ShrOp>(user, pyptoResultTypes(user, operands), mapped(rewriter, tile),
+                                                  mapped(rewriter, scalar));
       } else if (isa<arith::DivFOp>(user) && user->getOperand(0) == bcast) {
         // `scalar / tile`: `pl.div` demands src0/src1/dst share one
         // valid shape, but a materialized broadcast carries the
@@ -3795,7 +3900,7 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
       // allocation for it) is materialized. The clamp is commutative,
       // so the broadcast may sit on either side.
       Value tile = user->getOperand(1) == bcast ? user->getOperand(0) : user->getOperand(1);
-      if (isa<arith::MaximumFOp>(user)) {
+      if (isa<arith::MaximumFOp, arith::MaxSIOp, arith::MaxUIOp>(user)) {
         rewriter.replaceOpWithNewOp<pypto::MaximumsOp>(user, pyptoResultTypes(user, operands), mapped(rewriter, tile),
                                                        mapped(rewriter, scalar));
       } else {
@@ -5489,6 +5594,29 @@ static void foldSliceViews(func::FuncOp funcOp) {
   }
 }
 
+/// Erases the ops the patterns left without users, e.g. the tile carrier a
+/// fused scalar broadcast no longer needs. The conversion driver's own
+/// dead-op removal never sees them: it only visits the ops that existed
+/// before the conversion, not the ones the patterns created. Only trivially
+/// dead ops go, and a chain unwinds over the rounds because a producer
+/// becomes dead once its last user is erased.
+static void eraseTriviallyDeadOps(func::FuncOp funcOp) {
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    SmallVector<Operation *> dead;
+    funcOp.walk([&](Operation *op) {
+      if (isOpTriviallyDead(op)) {
+        dead.push_back(op);
+      }
+    });
+    for (Operation *op : dead) {
+      op->erase();
+      changed = true;
+    }
+  }
+}
+
 /// Promotes 0-D (scalar) output parameters to [1]: the device runtime has
 /// no 0-D tensor form, so a scalar output must be handed out through a
 /// one-element buffer -- the same shape `storeScalarReturn` appends for
@@ -5636,6 +5764,7 @@ struct ConvertVectorToPyptoPass : impl::ConvertVectorToPyptoBase<ConvertVectorTo
     // stride whenever the window is narrower than the source row, so slices
     // that only feed loads/stores address the base directly instead.
     foldSliceViews(funcOp);
+    eraseTriviallyDeadOps(funcOp);
   }
 };
 

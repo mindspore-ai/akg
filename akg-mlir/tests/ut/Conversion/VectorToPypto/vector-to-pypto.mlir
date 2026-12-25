@@ -196,11 +196,11 @@ func.func @test_scalar_broadcast_no_fusion(%arg0 : memref<1x32xf32>, %arg1 : mem
   // CHECK-SAME: attributes {emitpy.out_args = array<i64: 2>, emitpy.pypto_kernel
   // CHECK: %[[V0:.*]] = emitpy.call_opaque "pl.load"(%arg0)
   // CHECK: %[[V1:.*]] = emitpy.call_opaque "pl.load"(%arg1)
-  // The broadcast sits on the comparison's lhs, so the fusion pattern does
-  // not apply: the literal scalar is materialized on a full carrier tile and
-  // the comparison stays in tile-vs-tile form.
-  // CHECK: %[[CARRIER:.*]] = emitpy.call_opaque "pl.tile.full"()
-  // CHECK: %[[C:.*]] = emitpy.call_opaque "pl.cmp"(%[[CARRIER]], %[[V0]])
+  // The broadcast sits on the comparison's lhs: its scalar is read out of
+  // the converted tile and the comparison takes the tile-scalar form, with
+  // the operands swapped and the predicate inverted. No carrier tile is
+  // needed for the comparison.
+  // CHECK: %[[C:.*]] = emitpy.call_opaque "pl.tile.cmps"(%[[V0]])
   // CHECK: %[[LANES:.*]] = emitpy.call_opaque "pl.tile.select"(%[[C]],
   // CHECK: %[[INV:.*]] = emitpy.call_opaque "pl.tile.cmps"(%[[LANES]])
   // CHECK: emitpy.call_opaque "pl.tile.select"(%[[INV]], %[[V1]])
@@ -209,8 +209,7 @@ func.func @test_scalar_broadcast_no_fusion(%arg0 : memref<1x32xf32>, %arg1 : mem
   // PYPTO-LABEL: func.func @test_scalar_broadcast_no_fusion(
   // PYPTO: %[[V0:.*]] = pypto.load %arg0[{{.*}}] : memref<1x32xf32> -> !pypto.tile<f32, [1, 32]>
   // PYPTO: %[[V1:.*]] = pypto.load %arg1[{{.*}}] : memref<1x32xf32> -> !pypto.tile<f32, [1, 32]>
-  // PYPTO: %[[CARRIER:.*]] = pypto.tile_full "0.0" : !pypto.tile<f32, [1, 32]>
-  // PYPTO: %[[CMP:.*]] = pypto.cmp {{ *}}le, %[[CARRIER]], %[[V0]] : !pypto.tile<f32, [1, 32]>, !pypto.tile<f32, [1, 32]> -> !pypto.tile<i1, [1, 32]>
+  // PYPTO: %[[CMP:.*]] = pypto.cmp {{ *}}ge, %[[V0]], {{.*}} : !pypto.tile<f32, [1, 32]>, f32 -> !pypto.tile<i1, [1, 32]>
   // PYPTO: %[[LANES:.*]] = pypto.select %[[CMP]],
   // PYPTO: %[[INV:.*]] = pypto.cmp eq, %[[LANES]],
   // PYPTO: pypto.select %[[INV]], %[[V1]], {{.*}} : !pypto.tile<i1, [1, 32]>, !pypto.tile<f32, [1, 32]>, f32
@@ -1279,5 +1278,58 @@ func.func @test_rank0_tile_broadcast(%arg0: memref<1xi64>, %arg1: memref<8xi8>) 
   %narrow = npuvector.trunci %scalar : !npuvector.i64 to !npuvector.i8
   %vector = npuvector.broadcast %narrow : !npuvector.i8 to !npuvector<8xi8>
   npuvector.transfer_write %vector, %arg1[%c0] : !npuvector<8xi8>, memref<8xi8>
+  return
+}
+
+// -----
+
+// Integer scalar broadcasts fuse onto the scalar forms of the bitwise ops,
+// the shifts and the integer clamps, so no carrier tile is materialized.
+func.func @test_scalar_broadcast_int_bitwise_fusion(%arg0 : memref<1x8xi32>, %arg1 : memref<1x8xi32>, %arg2 : memref<1x8xi32>, %arg3 : memref<1x8xi32>, %arg4 : memref<1x8xi32>, %arg5 : memref<1x8xi32>, %arg6 : memref<1x8xi32>) {
+  // CHECK-LABEL: func.func @test_scalar_broadcast_int_bitwise_fusion(
+  // CHECK: %[[C3:.*]] = emitpy.call_opaque "pl.const"() {{.*}}"3"{{.*}}pl.INT32
+  // CHECK: %[[C5:.*]] = emitpy.call_opaque "pl.const"() {{.*}}"5"{{.*}}pl.INT32
+  // CHECK-NOT: "pl.tile.full"
+  // CHECK: %[[V:.*]] = emitpy.call_opaque "pl.load"(%arg0)
+  // CHECK: %[[A:.*]] = emitpy.call_opaque "pl.and_"(%[[V]], %[[C3]])
+  // CHECK: %[[O:.*]] = emitpy.call_opaque "pl.or_"(%[[A]], %[[C3]])
+  // CHECK: %[[S:.*]] = emitpy.call_opaque "pl.shl"(%[[O]], %[[C5]])
+  // CHECK: %[[R:.*]] = emitpy.call_opaque "pl.shr"(%[[S]], %[[C5]])
+  // CHECK: %[[UP:.*]] = emitpy.call_opaque "pl.maximums"(%[[R]], %[[C3]])
+  // CHECK: %[[MN:.*]] = emitpy.call_opaque "pl.minimums"(%[[UP]], %[[C5]])
+  // CHECK-NOT: "pl.tile.full"
+  // CHECK: emitpy.call_opaque "pl.store"(%[[MN]], %arg6)
+
+  // PYPTO-LABEL: func.func @test_scalar_broadcast_int_bitwise_fusion(
+  // PYPTO: %[[C3:.*]] = pypto.constant "3" : i32
+  // PYPTO: %[[C5:.*]] = pypto.constant "5" : i32
+  // PYPTO: %[[V:.*]] = pypto.load %arg0[{{.*}}] : memref<1x8xi32> -> !pypto.tile<i32, [1, 8]>
+  // PYPTO: %[[A:.*]] = pypto.and %[[V]], %[[C3]] : !pypto.tile<i32, [1, 8]>, i32 to !pypto.tile<i32, [1, 8]>
+  // PYPTO: %[[O:.*]] = pypto.or %[[A]], %[[C3]] : !pypto.tile<i32, [1, 8]>, i32 to !pypto.tile<i32, [1, 8]>
+  // PYPTO: %[[S:.*]] = pypto.shl %[[O]], %[[C5]] : !pypto.tile<i32, [1, 8]>, i32 to !pypto.tile<i32, [1, 8]>
+  // PYPTO: %[[R:.*]] = pypto.shr %[[S]], %[[C5]] : !pypto.tile<i32, [1, 8]>, i32 to !pypto.tile<i32, [1, 8]>
+  // PYPTO: %[[UP:.*]] = pypto.maximums %[[R]], %[[C3]] : !pypto.tile<i32, [1, 8]>, i32 to !pypto.tile<i32, [1, 8]>
+  // PYPTO: %[[MN:.*]] = pypto.minimums %[[UP]], %[[C5]] : !pypto.tile<i32, [1, 8]>, i32 to !pypto.tile<i32, [1, 8]>
+  // PYPTO: pypto.store %[[MN]], %arg6[{{.*}}]
+
+  %c0 = arith.constant 0 : index
+  %c0_i32 = arith.constant 0 : i32
+  %c3 = arith.constant 3 : i32
+  %c5 = arith.constant 5 : i32
+  %b3 = npuvector.broadcast %c3 : i32 to !npuvector<1x8xi32>
+  %b5 = npuvector.broadcast %c5 : i32 to !npuvector<1x8xi32>
+  %v = npuvector.transfer_read %arg0[%c0, %c0], %c0_i32 : memref<1x8xi32>, !npuvector<1x8xi32>
+  %a = arith.andi %v, %b3 : !npuvector<1x8xi32>
+  npuvector.transfer_write %a, %arg1[%c0, %c0] : !npuvector<1x8xi32>, memref<1x8xi32>
+  %o = arith.ori %b3, %a : !npuvector<1x8xi32>
+  npuvector.transfer_write %o, %arg2[%c0, %c0] : !npuvector<1x8xi32>, memref<1x8xi32>
+  %s = arith.shli %o, %b5 : !npuvector<1x8xi32>
+  npuvector.transfer_write %s, %arg3[%c0, %c0] : !npuvector<1x8xi32>, memref<1x8xi32>
+  %r = arith.shrsi %s, %b5 : !npuvector<1x8xi32>
+  npuvector.transfer_write %r, %arg4[%c0, %c0] : !npuvector<1x8xi32>, memref<1x8xi32>
+  %up = arith.maxsi %r, %b3 : !npuvector<1x8xi32>
+  npuvector.transfer_write %up, %arg5[%c0, %c0] : !npuvector<1x8xi32>, memref<1x8xi32>
+  %mn = arith.minsi %up, %b5 : !npuvector<1x8xi32>
+  npuvector.transfer_write %mn, %arg6[%c0, %c0] : !npuvector<1x8xi32>, memref<1x8xi32>
   return
 }
