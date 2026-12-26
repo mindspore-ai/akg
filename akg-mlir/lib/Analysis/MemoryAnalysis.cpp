@@ -735,8 +735,21 @@ class MemoryPeakEstimator {
   bool hasMismatchedInputDims(Operation *op, bool transpose) const;
   bool canHoistAfterVectorization(Operation *op, llvm::DenseMap<Value, bool> &invariant);
   void collectHoistedOps_();
+  void scheduleHoistedOps(int64_t &opTimeIndex);
   void scheduleTaskHoists(int64_t &opTimeIndex);
   void extendLoopInvariantLifetimes_(int64_t lastOpTime);
+  // One vector covers the columns in a block, but the serial row loop survives.
+  bool isBlockVectorAxis(scf::ForOp loop) const {
+    if (!input_.enablePto || !input_.planVecAllocations || input_.taskPipelineRoot) return false;
+    auto parent = dyn_cast<scf::ForOp>(loop->getParentOp());
+    if (!parent || input_.outerTileSizePerLoop.lookup(parent) <= 1 || input_.tileUpperBoundPerLoop.lookup(parent) > 1 ||
+        loop.getNumRegionIterArgs()) {
+      return false;
+    }
+    const auto tile = getLoopTile(loop);
+    return tile.mainIterations > 1 && !tile.tail && tile.width == input_.outerTileSizePerLoop.lookup(loop);
+  }
+  bool foldsLoopForHoist(scf::ForOp loop) const { return foldsReductionLoop(loop) || isBlockVectorAxis(loop); }
   bool retainsLoop(scf::ForOp loop) const {
     return !input_.unitParallelLoops.contains(loop) &&
            !(input_.isWholeTiledLoop.lookup(loop) && input_.tileUpperBoundPerLoop.lookup(loop) > 1);
@@ -3142,7 +3155,7 @@ void MemoryPeakEstimator::collectHoistedOps_() {
   if (input_.planVecAllocations) {
     for (auto entry : forOpToIndex_) {
       auto loop = cast<scf::ForOp>(entry.first);
-      if (foldsReductionLoop(loop)) {
+      if (foldsLoopForHoist(loop)) {
         invariant[loop.getInductionVar()] = true;
         foldedAxes.insert(entry.second);
       }
@@ -3204,15 +3217,37 @@ void MemoryPeakEstimator::scheduleTaskHoists(int64_t &opTimeIndex) {
   for (Operation *op : taskHoists_) assignOpTimeline_(op, opTimeIndex);
 }
 
+void MemoryPeakEstimator::scheduleHoistedOps(int64_t &opTimeIndex) {
+  SmallVector<Operation *> ops;
+  for (const OpRecord &rec : perOpList_) {
+    if (hoistedOps_.contains(rec.sourceOp) && !taskHoists_.contains(rec.sourceOp)) {
+      ops.push_back(rec.sourceOp);
+    }
+  }
+  // HoistLoopIndependentOps moves ready producers in rounds, preserving order within each round.
+  for (auto first = ops.begin(); first != ops.end();) {
+    Block *body = (*first)->getBlock();
+    auto last = std::find_if(first, ops.end(), [body](Operation *op) { return op->getBlock() != body; });
+    if (auto loop = dyn_cast<scf::ForOp>(body->getParentOp()); loop && isBlockVectorAxis(loop)) {
+      llvm::DenseMap<Operation *, unsigned> depth;
+      for (auto *op : llvm::make_range(first, last)) {
+        unsigned level = 0;
+        for (Value v : op->getOperands()) level = std::max(level, depth.lookup(v.getDefiningOp()));
+        depth[op] = level + 1;
+      }
+      llvm::stable_sort(llvm::make_range(first, last),
+                        [&](auto *a, auto *b) { return depth.lookup(a) < depth.lookup(b); });
+    }
+    first = last;
+  }
+  for (Operation *op : ops) assignOpTimeline_(op, opTimeIndex);
+}
+
 int64_t MemoryPeakEstimator::buildBufferTimeline() {
   // Establish definition order first. Broadcast lowering resolves the actual reads before liveness is finalized.
   int64_t opTimeIndex = 0;
   collectHoistedOps_();
-  for (const OpRecord &rec : perOpList_) {
-    if (hoistedOps_.contains(rec.sourceOp) && !taskHoists_.contains(rec.sourceOp)) {
-      assignOpTimeline_(rec.sourceOp, opTimeIndex);
-    }
-  }
+  scheduleHoistedOps(opTimeIndex);
   if (!input_.planVecAllocations) {
     walkFuncBodyUntilReturn(input_.func, WalkOrder::PreOrder, [this, &opTimeIndex](Operation *op) {
       if (auto forOp = dyn_cast<scf::ForOp>(op)) assignForEntryTimeline_(forOp, opTimeIndex);
@@ -4618,7 +4653,7 @@ bool MemoryPeakEstimator::canReuseTimeline(const PeakAnalysisInput &prior) const
 int64_t MemoryPeakEstimator::prepareTimeline(PeakAnalysisCache *cache) {
   const auto &bounds = input_.tileUpperBoundPerLoop;
   if (cache && input_.planVecAllocations && llvm::any_of(bounds, [&](auto entry) {
-        return foldsReductionLoop(entry.first) || getLoopTile(entry.first).coversWholeLoop();
+        return foldsLoopForHoist(entry.first) || getLoopTile(entry.first).coversWholeLoop();
       }))
     cache = nullptr;
   if (cache && *cache && canReuseTimeline((*cache)->input_)) {
