@@ -1333,3 +1333,77 @@ func.func @test_scalar_broadcast_int_bitwise_fusion(%arg0 : memref<1x8xi32>, %ar
   npuvector.transfer_write %mn, %arg6[%c0, %c0] : !npuvector<1x8xi32>, memref<1x8xi32>
   return
 }
+
+// -----
+
+// On a target whose tile-scalar and/or take 8/16-bit integers only, the i32
+// and/or keep a `tile.full` carrier and lower onto the tile/tile form, while
+// the shift still fuses onto its tile-scalar form.
+func.func @test_scalar_broadcast_int_bitwise_wide(%arg0 : memref<1x8xi32>, %arg1 : memref<1x8xi32>, %arg2 : memref<1x8xi32>) attributes {arch = "Ascend910B4"} {
+  // CHECK-LABEL: func.func @test_scalar_broadcast_int_bitwise_wide(
+  // CHECK-DAG: %[[C5:.*]] = emitpy.call_opaque "pl.const"() {{.*}}"5"{{.*}}pl.INT32
+  // CHECK-DAG: %[[B3:.*]] = emitpy.call_opaque "pl.tile.full"() {{.*}}"pl.const(3, pl.INT32)"
+  // CHECK-DAG: %[[V:.*]] = emitpy.call_opaque "pl.load"(%arg0)
+  // CHECK: %[[A:.*]] = emitpy.call_opaque "pl.and_"(%[[V]], %[[B3]])
+  // CHECK: %[[O:.*]] = emitpy.call_opaque "pl.or_"(%[[B3]], %[[A]])
+  // CHECK: %[[S:.*]] = emitpy.call_opaque "pl.shl"(%[[O]], %[[C5]])
+  // CHECK: emitpy.call_opaque "pl.store"(%[[S]], %arg2)
+
+  // PYPTO-LABEL: func.func @test_scalar_broadcast_int_bitwise_wide(
+  // PYPTO-DAG: %[[C5:.*]] = pypto.constant "5" : i32
+  // PYPTO-DAG: %[[B3:.*]] = pypto.tile_full "3" : !pypto.tile<i32, [1, 8]>
+  // PYPTO-DAG: %[[V:.*]] = pypto.load %arg0[{{.*}}] : memref<1x8xi32> -> !pypto.tile<i32, [1, 8]>
+  // PYPTO: %[[A:.*]] = pypto.and %[[V]], %[[B3]] : !pypto.tile<i32, [1, 8]>, !pypto.tile<i32, [1, 8]> to !pypto.tile<i32, [1, 8]>
+  // PYPTO: %[[O:.*]] = pypto.or %[[B3]], %[[A]] : !pypto.tile<i32, [1, 8]>, !pypto.tile<i32, [1, 8]> to !pypto.tile<i32, [1, 8]>
+  // PYPTO: %[[S:.*]] = pypto.shl %[[O]], %[[C5]] : !pypto.tile<i32, [1, 8]>, i32 to !pypto.tile<i32, [1, 8]>
+  // PYPTO: pypto.store %[[S]], %arg2[{{.*}}]
+
+  %c0 = arith.constant 0 : index
+  %c0_i32 = arith.constant 0 : i32
+  %c3 = arith.constant 3 : i32
+  %c5 = arith.constant 5 : i32
+  %b3 = npuvector.broadcast %c3 : i32 to !npuvector<1x8xi32>
+  %b5 = npuvector.broadcast %c5 : i32 to !npuvector<1x8xi32>
+  %v = npuvector.transfer_read %arg0[%c0, %c0], %c0_i32 : memref<1x8xi32>, !npuvector<1x8xi32>
+  %a = arith.andi %v, %b3 : !npuvector<1x8xi32>
+  npuvector.transfer_write %a, %arg1[%c0, %c0] : !npuvector<1x8xi32>, memref<1x8xi32>
+  %o = arith.ori %b3, %a : !npuvector<1x8xi32>
+  %s = arith.shli %o, %b5 : !npuvector<1x8xi32>
+  npuvector.transfer_write %s, %arg2[%c0, %c0] : !npuvector<1x8xi32>, memref<1x8xi32>
+  return
+}
+
+// -----
+
+// The 8/16-bit and/or still fuse onto the tile-scalar form on that target,
+// so no carrier tile is materialized.
+func.func @test_scalar_broadcast_int_bitwise_narrow(%arg0 : memref<1x8xi16>, %arg1 : memref<1x8xi16>, %arg2 : memref<1x8xi16>) attributes {arch = "Ascend910B4"} {
+  // CHECK-LABEL: func.func @test_scalar_broadcast_int_bitwise_narrow(
+  // CHECK-DAG: %[[C3:.*]] = emitpy.call_opaque "pl.const"() {{.*}}"3"{{.*}}pl.INT16
+  // CHECK-NOT: "pl.tile.full"
+  // CHECK: %[[V:.*]] = emitpy.call_opaque "pl.load"(%arg0)
+  // CHECK: %[[A:.*]] = emitpy.call_opaque "pl.and_"(%[[V]], %[[C3]])
+  // CHECK: %[[O:.*]] = emitpy.call_opaque "pl.or_"(%[[A]], %[[C3]])
+  // CHECK-NOT: "pl.tile.full"
+  // CHECK: emitpy.call_opaque "pl.store"(%[[O]], %arg2)
+
+  // PYPTO-LABEL: func.func @test_scalar_broadcast_int_bitwise_narrow(
+  // PYPTO-DAG: %[[C3:.*]] = pypto.constant "3" : i16
+  // PYPTO-NOT: pypto.tile_full
+  // PYPTO: %[[V:.*]] = pypto.load %arg0[{{.*}}] : memref<1x8xi16> -> !pypto.tile<i16, [1, 8]>
+  // PYPTO: %[[A:.*]] = pypto.and %[[V]], %[[C3]] : !pypto.tile<i16, [1, 8]>, i16 to !pypto.tile<i16, [1, 8]>
+  // PYPTO: %[[O:.*]] = pypto.or %[[A]], %[[C3]] : !pypto.tile<i16, [1, 8]>, i16 to !pypto.tile<i16, [1, 8]>
+  // PYPTO-NOT: pypto.tile_full
+  // PYPTO: pypto.store %[[O]], %arg2[{{.*}}]
+
+  %c0 = arith.constant 0 : index
+  %c0_i16 = arith.constant 0 : i16
+  %c3 = arith.constant 3 : i16
+  %b3 = npuvector.broadcast %c3 : i16 to !npuvector<1x8xi16>
+  %v = npuvector.transfer_read %arg0[%c0, %c0], %c0_i16 : memref<1x8xi16>, !npuvector<1x8xi16>
+  %a = arith.andi %v, %b3 : !npuvector<1x8xi16>
+  npuvector.transfer_write %a, %arg1[%c0, %c0] : !npuvector<1x8xi16>, memref<1x8xi16>
+  %o = arith.ori %b3, %a : !npuvector<1x8xi16>
+  npuvector.transfer_write %o, %arg2[%c0, %c0] : !npuvector<1x8xi16>, memref<1x8xi16>
+  return
+}

@@ -3697,8 +3697,15 @@ class ScalarBroadcastFusionPattern : public OpConversionPattern<npuvector::Broad
   /// OpToPyptoOpPattern registrations). XOR is excluded: its pypto form
   /// needs a scratch tile as large as the tile operand, so fusing the
   /// scalar would merely swap the carrier for an equally sized scratch and
-  /// save nothing.
+  /// save nothing. Bitwise and/or fuse only where the runtime's tile-scalar
+  /// form accepts the element type: on non-register targets it takes 8/16-bit
+  /// integers only, so a wider and/or keeps its broadcast carrier and lowers
+  /// onto the tile/tile form (which does accept it).
   static bool isFusableArithBinary(Operation *op) {
+    if (isa<arith::AndIOp, arith::OrIOp>(op) && isNonRegBroadcast(op)) {
+      auto intType = dyn_cast<IntegerType>(getElementTypeOrSelf(op->getResult(0).getType()));
+      return intType && intType.getWidth() <= 16;
+    }
     return isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
                arith::DivSIOp, arith::DivUIOp, arith::AndIOp, arith::OrIOp, arith::ShLIOp, arith::ShRSIOp,
                arith::ShRUIOp>(op);
