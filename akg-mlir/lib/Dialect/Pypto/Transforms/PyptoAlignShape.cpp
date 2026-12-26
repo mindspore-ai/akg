@@ -1484,7 +1484,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     result.replaceAllUsesExcept(restored.getResult(), restored.getOperation());
   }
 
-  // A2/A3 TFILLPAD computes right padding from the column count.
+  // Expand along the contiguous dimension to avoid column TFILLPAD failures on A2/A3 and A5.
   static void padColumnAsRow(pypto::FillPadExpandOp pad) {
     auto src = dyn_cast<TileType>(pad.getSource().getType());
     auto dst = dyn_cast<TileType>(pad.getResult().getType());
@@ -1515,9 +1515,7 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     auto arch = getOperation()->getAttrOfType<StringAttr>("arch");
     const auto *config = arch ? akg::findHardwareConfig(arch.str()) : nullptr;
     if (!config) return;
-    if (!config->isRegBasedArch) {
-      getOperation().walk(padColumnAsRow);
-    }
+    getOperation().walk(padColumnAsRow);
     getOperation().walk(selectColumnAsRow);
   }
 
