@@ -1204,25 +1204,6 @@ static bool extendReceiverWithSiblingForLoops(const OpsPair &ops, SmallVectorImp
   return true;
 }
 
-// True if any slice level has more than one iteration (full-range or non-1 trip count).
-// Used to decide whether the cloned body is purely sequential (anchor-based insertPoint)
-// or carries leftover inner fors (fall back to block begin / end-1).
-static bool sliceHasInnerFor(const ComputationSliceState &slice, unsigned numSliceLoopIVs) {
-  for (unsigned i = 0; i < numSliceLoopIVs; ++i) {
-    AffineMap lb = slice.lbs[i];
-    AffineMap ub = slice.ubs[i];
-    if (!lb || !ub || lb.getNumResults() != kSingleMapResult || ub.getNumResults() != kSingleMapResult) {
-      return true;
-    }
-    AffineExpr diff = ub.getResult(kFirstResultIndex) - lb.getResult(kFirstResultIndex);
-    auto cst = dyn_cast<AffineConstantExpr>(diff);
-    if (!cst || cst.getValue() != kSingleIterationCount) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Add to candidates any op in targetBlock whose memref accesses conflict with the cloned
 // for-op's reads/writes (RAW where dst reads cloned-writes; WAR/WAW where dst writes a
 // memref cloned reads or writes). dependentOpPairs only carries the primary fusion mediator,
@@ -1310,6 +1291,34 @@ struct InsertPointContext {
   Block::iterator fallbackPoint;
 };
 
+// Returns the last op in targetBlock that stores to a mediator memref written by either
+// side of any dependence pair, or nullptr when no pair writes a memref stored in the block.
+static Operation *findLastMediatorStore(const std::vector<std::pair<Operation *, Operation *>> &dependentOpPairs,
+                                        Block *targetBlock) {
+  Operation *lastMediatorStore = nullptr;
+  for (const auto &dep : dependentOpPairs) {
+    Value mediator;
+    if (auto write = dyn_cast<AffineWriteOpInterface>(dep.first))
+      mediator = getSourceMemRef(write.getMemRef());
+    else if (auto write = dyn_cast<AffineWriteOpInterface>(dep.second))
+      mediator = getSourceMemRef(write.getMemRef());
+    if (!mediator)
+      continue;
+    for (Operation &op : *targetBlock) {
+      bool writesMediator = false;
+      op.walk([&](Operation *nested) {
+        if (auto write = dyn_cast<AffineWriteOpInterface>(nested))
+          writesMediator |= getSourceMemRef(write.getMemRef()) == mediator;
+      });
+      if (writesMediator && (lastMediatorStore == nullptr || lastMediatorStore->isBeforeInBlock(&op)))
+        lastMediatorStore = &op;
+    }
+  }
+  return lastMediatorStore;
+}
+
+// Anchor the complete cloned block after the last mediator write. Unrelated
+// SSA/conflict candidates must not move it past the producer's final store.
 static Block::iterator chooseInsertPoint(const OpsPair &ops,
                                          const std::vector<std::pair<Operation *, Operation *>> &dependentOpPairs,
                                          const InsertPointContext &ctx) {
@@ -1328,6 +1337,9 @@ static Block::iterator chooseInsertPoint(const OpsPair &ops,
   addMemrefConflictCandidates(ctx.isBackwardSlice ? ops.opsA : ops.opsB, ctx.targetBlock, ctx.surroundingLoops,
                               candidates);
   expandCandidatesViaSSA(ctx.targetBlock, candidates);
+
+  if (Operation *lastMediatorStore = findLastMediatorStore(dependentOpPairs, ctx.targetBlock))
+    return std::next(lastMediatorStore->getIterator());
 
   Operation *anchor = nullptr;
   for (Operation *cand : candidates) {
@@ -1440,8 +1452,7 @@ SliceComputationResult computeSliceUnionAKG(ArrayRef<Operation *> opsA, ArrayRef
   // that get reset here can be re-tightened to in-scope partner IVs by align.
   expandSliceBoundsForOutOfScopeIV(*sliceUnion, numSliceLoopIVs, loopDepth, surroundingLoops);
 
-  // Outer-level structural alignment runs before insertPoint selection so
-  // sliceHasInnerFor sees the post-alignment lbs/ubs.
+  // Outer-level structural alignment runs before insertPoint selection.
   alignSliceWithPartnerLoops(*sliceUnion, loopDepth, numSliceLoopIVs, surroundingLoops);
 
   // When the src access lives shallower than the requested fusion depth, try to extend
@@ -1469,12 +1480,8 @@ SliceComputationResult computeSliceUnionAKG(ArrayRef<Operation *> opsA, ArrayRef
   //   parallel to siblings in the middle of flat producer/consumer chains.
   Block *targetBlock = surroundingLoops[loopDepth - kDepDepthIncrement].getBody();
   auto fallbackPoint = isBackwardSlice ? targetBlock->begin() : std::prev(targetBlock->end());
-  if (sliceHasInnerFor(*sliceUnion, numSliceLoopIVs)) {
-    sliceUnion->insertPoint = fallbackPoint;
-  } else {
-    InsertPointContext ipCtx{targetBlock, surroundingLoops, isBackwardSlice, fallbackPoint};
-    sliceUnion->insertPoint = chooseInsertPoint(opsPair, dependentOpPairs, ipCtx);
-  }
+  InsertPointContext ipCtx{targetBlock, surroundingLoops, isBackwardSlice, fallbackPoint};
+  sliceUnion->insertPoint = chooseInsertPoint(opsPair, dependentOpPairs, ipCtx);
 
   // Check if the slice computed is valid. Return success only if it is verified
   // that the slice is valid, otherwise return appropriate failure status.
