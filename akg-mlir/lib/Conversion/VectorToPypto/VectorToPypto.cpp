@@ -3088,6 +3088,12 @@ static LogicalResult materializeSingletonVector(npuvector::BroadcastOp op, Shape
                                                 ConversionPatternRewriter &rewriter) {
   Value source = mapped(rewriter, op.getSource());
   int64_t cols = resultType.getDimSize(0);
+  // A rank-zero vector already occupies a one-element tile. Expanding it
+  // back to [1] would turn the first-row slice into a padded column.
+  if (cols == 1 && source.getType() == pyptoType(resultType)) {
+    rewriter.replaceOp(op, source);
+    return success();
+  }
   bool privateNorm = cols > 1 && isPrivateRowNorm(op.getSource()) &&
     llvm::all_of(op.getSource().getUsers(), [](Operation *user) {
       auto broadcast = dyn_cast<npuvector::BroadcastOp>(user);

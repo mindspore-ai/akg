@@ -1256,11 +1256,26 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     return window;
   }
 
+  static void alignSingletonSlice(pypto::ReshapeOp view, TileType target, const Shape &logical) {
+    auto slice = view.getSource().getDefiningOp<pypto::SliceOp>();
+    if (logical != Shape({1, 1}) || !slice || !slice->hasOneUse() || slice.getDropDims()) return;
+    auto src = dyn_cast<TileType>(slice.getSource().getType());
+    int64_t n = slice.getWindow().front();
+    if (!src || !src.hasStaticShape() || n <= 1 || slice.getWindow().back() != 1 || src.getShape().back() < n ||
+        target.getShape() != ArrayRef<int64_t>({n}) || n % allocationUnit(target.getElementType()) != 0 ||
+        view.getValidExtents().size() != 1 || !matchPattern(view.getValidExtents().front(), m_One()) ||
+        !llvm::all_of(slice.getOffsets(), [](Value v) { return matchPattern(v, m_Zero()); }))
+      return;
+    slice.setWindowAttr(DenseI64ArrayAttr::get(view.getContext(), {1, n}));
+    slice.getResult().setType(TileType::get(target.getElementType(), {1, n}));
+  }
+
   void cropPaddedReshape(pypto::ReshapeOp view) {
     auto it = reshapeSources.find(view);
     if (it == reshapeSources.end()) return;
     auto source = cast<TileType>(view.getSource().getType());
     auto target = cast<TileType>(view.getResult().getType());
+    alignSingletonSlice(view, target, it->second);
     if (!source.hasStaticShape() || !target.hasStaticShape() ||
         getStaticNumElements(source.getShape()) == getStaticNumElements(target.getShape()))
       return;
@@ -1480,8 +1495,8 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
     runColumnAsRow(pad);
   }
 
-  // On A2/A3 the compare needs an aligned row and TSELS sizes its scratch
-  // from the source width before backend layout repair.
+  // The compare needs an aligned row on both A2/A3 and A5. A2/A3 also
+  // size TSELS scratch from the source width before backend layout repair.
   static void selectColumnAsRow(pypto::SelectOp select) {
     auto cmp = select.getCondition().getDefiningOp<pypto::CmpOp>();
     auto mask = dyn_cast<TileType>(select.getCondition().getType());
@@ -1499,8 +1514,10 @@ struct PyptoAlignShapePass : impl::PyptoAlignShapeBase<PyptoAlignShapePass> {
   void legalizeColumnOps() {
     auto arch = getOperation()->getAttrOfType<StringAttr>("arch");
     const auto *config = arch ? akg::findHardwareConfig(arch.str()) : nullptr;
-    if (!config || config->isRegBasedArch) return;
-    getOperation().walk(padColumnAsRow);
+    if (!config) return;
+    if (!config->isRegBasedArch) {
+      getOperation().walk(padColumnAsRow);
+    }
     getOperation().walk(selectColumnAsRow);
   }
 
