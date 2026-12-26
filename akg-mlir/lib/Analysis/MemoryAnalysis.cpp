@@ -3979,7 +3979,11 @@ void MemoryPeakEstimator::modelOperationBuffers() {
     } else if (rec.opType == kOpTypeArithSelect) {
       if (auto select = dyn_cast<arith::SelectOp>(rec.sourceOp)) modelSelectBuffer(rec, select);
     } else if (rec.opType == kOpTypeMemRefStore) {
-      if (input_.enableMultibuffer) bufferInfoList_[rec.inputBufferIndexes.front()].multiNum = MULTI_BUFFER_NUM;
+      if (!input_.enableMultibuffer) continue;
+      auto value = bufferInfoIndexMap_.find(cast<memref::StoreOp>(rec.sourceOp).getValue());
+      if (value != bufferInfoIndexMap_.end() && llvm::is_contained(rec.inputBufferIndexes, value->second)) {
+        bufferInfoList_[value->second].multiNum = MULTI_BUFFER_NUM;
+      }
     } else if (rec.outputBufferIndex >= 0 && rec.outputBufferIndex < static_cast<int64_t>(bufferInfoList_.size())) {
       auto &output = bufferInfoList_[rec.outputBufferIndex];
       if (rec.opType == kOpTypeArithNegF) {
