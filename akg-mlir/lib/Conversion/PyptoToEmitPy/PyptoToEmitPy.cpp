@@ -1908,6 +1908,27 @@ static void loadTileParameter(OpBuilder &builder, BlockArgument arg, Type result
   }
 }
 
+/// Keep the caller's [N] signature and give row stores a [1, N] view.
+/// PyptoNormalizeTileRank may already have inserted the destination reshape.
+static void createOutputRowView(OpBuilder &builder, BlockArgument arg, RankedTensorType type) {
+  Value view;
+  for (OpOperand &use : llvm::make_early_inc_range(arg.getUses())) {
+    auto call = dyn_cast<emitpy::CallOpaqueOp>(use.getOwner());
+    if (call && call.getCallee() == "pl.reshape") continue;
+    if (!view) {
+      auto row = RankedTensorType::get({1, type.getDimSize(0)}, type.getElementType());
+      auto shape = builder.getAttr<emitpy::OpaqueAttr>(shapeToPythonListText(row.getShape()));
+      view =
+        builder
+          .create<emitpy::CallOpaqueOp>(arg.getLoc(), row, "pl.reshape", ValueRange{arg},
+                                        builder.getArrayAttr({builder.getIndexAttr(0), shape}),
+                                        builder.getArrayAttr({builder.getStringAttr(""), builder.getStringAttr("")}))
+          .getResult(0);
+    }
+    use.set(view);
+  }
+}
+
 /// Rewrites the kernel signature into the PyPTO out-parameter model:
 /// every parameter becomes an opaque annotation, vector results are
 /// turned into out parameters (already folded by the vector-to-pypto
@@ -1925,24 +1946,18 @@ static LogicalResult rewriteSignature(func::FuncOp funcOp, MLIRContext *ctx, Arr
   OpBuilder builder(ctx);
   builder.setInsertionPointToStart(&entry);
   for (auto [idx, type] : llvm::enumerate(originalInputs)) {
-    Type annotation;
-    if (outOnlyArgs.contains(static_cast<unsigned>(idx))) {
-      if (auto shaped = dyn_cast<ShapedType>(type);
-          shaped && shaped.getRank() == 1 && shaped.hasStaticShape() &&
-          shaped.getNumElements() * (shaped.getElementType().getIntOrFloatBitWidth() / 8) % 32 == 0) {
-        annotation =
-          pyptoShapedOpaque(ctx, SmallVector<int64_t>{1, shaped.getDimSize(0)}, shaped.getElementType(), "pl.Tensor");
-      }
-    }
-    if (!annotation) {
-      annotation = pyptoAnnotation(ctx, type);
-    }
+    Type annotation = pyptoAnnotation(ctx, type);
     if (!annotation) {
       return funcOp->emitError("parameter ") << idx << " has no PyPTO annotation";
     }
     newInputs.push_back(annotation);
     BlockArgument arg = entry.getArgument(idx);
     arg.setType(annotation);
+    if (outOnlyArgs.contains(static_cast<unsigned>(idx))) {
+      if (auto tensor = dyn_cast<RankedTensorType>(type); tensor && tensor.getRank() == 1 && tensor.hasStaticShape()) {
+        createOutputRowView(builder, arg, tensor);
+      }
+    }
     if (!arg.use_empty() && isa<pypto::TileType, VectorType, npuvector::NPUVectorType>(type)) {
       // Legacy vector types keep the pass converter's identity mapping.
       Type resultType = typeConverter.convertType(type);

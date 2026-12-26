@@ -962,16 +962,18 @@ static bool isPyptoTensorType(Type type) {
 
 /// Collects the tensor-level view ops of a PyPTO kernel body: ops that view
 /// an opaque pl.Tensor (a kernel parameter or another tensor-level view) and
-/// produce a memref, e.g. the pl.reshape calls generated from
-/// memref.collapse_shape/expand_shape. Such ops must be emitted at host
+/// produce a memref or a static tensor reshape. Emit these at host
 /// level: inside the CORE_GROUP scope of pl.at they would be materialized as
 /// tile ops operating on tensor values, which tile-level loads reject.
 static llvm::DenseSet<Operation *> collectTensorViewOps(Block &entry) {
   llvm::DenseSet<Operation *> viewOps;
   for (Operation &op : entry.without_terminator()) {
-    if (op.getNumResults() != 1 || !isa<MemRefType>(op.getResult(0).getType())) {
-      continue;
-    }
+    if (op.getNumResults() != 1) continue;
+    Type result = op.getResult(0).getType();
+    auto call = dyn_cast<CallOpaqueOp>(op);
+    bool tensorReshape =
+      isa<RankedTensorType>(result) && call && call.getCallee() == "pl.reshape" && op.getNumOperands() == 1;
+    if (!isa<MemRefType>(result) && !tensorReshape) continue;
     bool viewsTensor = llvm::any_of(op.getOperands(), [&](Value operand) {
       Operation *defOp = operand.getDefiningOp();
       return isPyptoTensorType(operand.getType()) || (defOp != nullptr && viewOps.contains(defOp));
